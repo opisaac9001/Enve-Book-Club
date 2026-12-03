@@ -5,14 +5,19 @@
 <p align="center">
   <a href="https://github.com/opisaac9001/Enve-Book-Club/actions/workflows/verify.yml"><img src="https://github.com/opisaac9001/Enve-Book-Club/actions/workflows/verify.yml/badge.svg" alt="Service tests"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--only-663399" alt="AGPL-3.0-only"></a>
-  <a href="https://discord.gg/Hw4nmXRehb"><img src="https://img.shields.io/badge/Discord-Enve-5865F2" alt="Enve Discord"></a>
+</p>
+
+<p align="center">
+  <a href="https://envemedia.com/"><img src="https://img.shields.io/badge/Enve-Media-F5921A?style=for-the-badge" alt="Enve Media website"></a>
+  <a href="https://discord.gg/Hw4nmXRehb"><img src="https://img.shields.io/badge/Discord-community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the Enve Discord community"></a>
+  <a href="https://buymeacoffee.com/envebookplayer"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=000000" alt="Support Enve on Buy Me a Coffee"></a>
 </p>
 
 Pick a book, set a reading plan, and talk about it as you go. Members can bring their own copy or read a copy shared by the host. The browser client runs on your server; no Enve app is required.
 
 ![The Lantern Society club home](screenshots/02-club-home.jpg)
 
-[More screenshots](screenshots/README.md) · [Setup guide](docs/hosting.md) · [API](protocol/BOOK-CLUB.md) · [Support](SUPPORT.md)
+[Screenshot gallery](screenshots/README.md) · [Setup guide](docs/hosting.md) · [API](protocol/BOOK-CLUB.md) · [Support](SUPPORT.md)
 
 ## Features
 
@@ -25,6 +30,18 @@ Pick a book, set a reading plan, and talk about it as you go. Members can bring 
 - Optional catalogs from Audiobookshelf, Grimmory, OPDS, or a custom adapter.
 
 The server stores its data in SQLite and keeps shared book files alongside it. Members do not give the club their personal library-server credentials.
+
+## Screenshots
+
+Captured in the browser on a test server, using fictional readers and books. Click a screenshot to view it at full size; the [complete gallery](screenshots/README.md) has ten screens.
+
+| Reading plans | Chapter discussions |
+| --- | --- |
+| [![Reading checkpoints and shared progress](screenshots/03-reading-plan.jpg)](screenshots/03-reading-plan.jpg) | [![Chapter discussion with a pinned prompt](screenshots/07-chapter-discussion.jpg)](screenshots/07-chapter-discussion.jpg) |
+| **Reading sessions** | **Books and reviews** |
+| [![Scheduled session with RSVP and calendar export](screenshots/06-reading-session.jpg)](screenshots/06-reading-session.jpg) | [![Book details, shelf status, and a review](screenshots/08-book-and-review.jpg)](screenshots/08-book-and-review.jpg) |
+| **Reader profiles** | **Private journals** |
+| [![Reader profile with posts and reviews](screenshots/09-reader-profile.jpg)](screenshots/09-reader-profile.jpg) | [![Private reading journal](screenshots/05-journal.jpg)](screenshots/05-journal.jpg) |
 
 ## Quick start
 
@@ -75,6 +92,28 @@ npm run verify:release
 The tests use disposable data. The release check exercises setup, permissions, browser sessions, shared files, and backup/restore. With Docker running, also run `node scripts/verify-release.mjs --docker`.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the source layout, browser fixtures, and Worker tests. Report vulnerabilities privately using [SECURITY.md](SECURITY.md).
+
+## Community and support
+
+Join [Discord](https://discord.gg/Hw4nmXRehb) to talk about Enve, share your setup, or ask for help. For bugs, include the steps to reproduce the problem and your server version. See [SUPPORT.md](SUPPORT.md) for where to post.
+
+If you would like to support development, you can [buy me a coffee](https://buymeacoffee.com/envebookplayer). Enve Book Club is free and open source; donations are optional.
+
+## Important links
+
+| Resource | Link |
+| --- | --- |
+| Enve Media | [envemedia.com](https://envemedia.com/) |
+| Enve Book Player | [Apps and downloads](https://envemedia.com/books/) · [Source](https://github.com/opisaac9001/Enve-Book-Player) |
+| Book Club setup | [Hosting guide](docs/hosting.md) |
+| Using Book Club | [Club guide](docs/clubs.md) · [Browser reader](docs/reader.md) |
+| Questions and ideas | [GitHub Discussions](https://github.com/opisaac9001/Enve-Book-Club/discussions) |
+| Bugs and tracked work | [GitHub Issues](https://github.com/opisaac9001/Enve-Book-Club/issues) |
+| General Enve support | [Enve Support](https://github.com/opisaac9001/Enve-Support) |
+| Community | [Discord](https://discord.gg/Hw4nmXRehb) |
+| Support development | [Buy Me a Coffee](https://buymeacoffee.com/envebookplayer) |
+| Contributing | [Contribution guide](CONTRIBUTING.md) · [Roadmap](ROADMAP.md) |
+| Security | [Report a vulnerability](SECURITY.md) |
 
 ## License
 
