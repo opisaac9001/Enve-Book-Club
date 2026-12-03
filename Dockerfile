@@ -1,4 +1,4 @@
-FROM node:24-bookworm-slim
+FROM node:25-bookworm-slim
 ARG SOURCE_URL=https://github.com/opisaac9001/Enve-Book-Club
 LABEL org.opencontainers.image.title="book club: by Enve" \
       org.opencontainers.image.licenses="AGPL-3.0-only" \
