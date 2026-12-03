@@ -26,4 +26,12 @@ Exercise sign-in, reading plans, discussions, the journal, and the browser reade
 
 Push the reviewed commit and check that GitHub Actions passes. Tag releases only after verification. A private repository stays private until the maintainer explicitly requests the visibility change.
 
-Before making the repository public, review branch protections, Discussions, and the support links. After changing visibility, enable private vulnerability reporting, secret scanning, and push protection if GitHub did not make them available while private. Check that the default source URL is accessible to users of a deployed instance.
+Before making the repository public, review Discussions and the support links. Check that the default source URL will be accessible to users of a deployed instance.
+
+After changing visibility, check these GitHub settings:
+
+- Protect `main`: require the `node (24)`, `node (26)`, `docker`, and `worker` checks with the branch up to date. Require pull requests, dismiss stale reviews, enforce the rules for administrators, and require linear history. Keep force pushes and branch deletion disabled.
+- Enable private vulnerability reporting, secret scanning, and push protection.
+- Keep Actions tokens read-only and Dependabot security updates enabled.
+
+GitHub did not allow branch protection or secret scanning on this private repository's current plan. The source has been scanned locally; enable the hosted protections when the repository becomes public.
