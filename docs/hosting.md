@@ -49,7 +49,7 @@ docker compose exec book-club node src/homelab/maintenance.mjs backup --output /
 mkdir -p ~/book-club-backups && docker compose cp book-club:/data/backups/2026-11-30 ~/book-club-backups/
 ```
 
-Copy backups off the host and outside this source tree. The local `backups/` folder is also ignored by Git. A backup holds everything the service stores, including private journals and notes, reading positions, session and recovery-key hashes, and hosted book files. Keep it private. It never contains catalog configuration or credentials, `.env` files or other configuration; keep those separately.
+Copy backups off the host and outside this source tree. The local `backups/` folder is also ignored by Git. A backup holds everything the service stores, including private journals and notes, reading positions, session and recovery-key hashes, and hosted book files. Keep it private. It excludes library connections, saved credentials, `.env` files and other configuration. Keep those separately and private. Browser connections are stored in `<database>.connections.json` with owner-only permissions; preserve that file to retain library IDs and host grants, or reconnect libraries and grant access again after restoring.
 
 Restore only into a fresh location with the service stopped. The tool verifies the format, every file's size and hash, the layout and the database integrity, refuses links and unexpected files, and never replaces an existing database or a non-empty hosted-copy folder:
 
@@ -72,7 +72,19 @@ Migrations only move forward, and an older build does not undo them; its `check`
 
 ## Catalog plugins
 
-Catalogs are optional. To add one with Compose:
+In **Admin → Libraries**, choose a service, name the connection, and enter its address:
+
+- **Grimmory:** use your normal Grimmory username and password, then choose a library. This uses the native API; OPDS does not need to be enabled. If you prefer an OPDS user, select **Grimmory OPDS user** instead.
+- **Audiobookshelf:** use your normal username and password, or select **API key**, then choose a book library.
+- **OPDS catalog:** enter the full feed URL. Add a username and password only when the feed requires them.
+
+These password sign-ins use local provider accounts; identity-provider/SSO sign-in is not included. Connections take effect immediately. **Test**, **Reconnect**, and **Disconnect** are available beside each connection. Disconnecting leaves copies already shared with clubs in place. Normal passwords are used only for sign-in; access and refresh tokens stay on the server. An expired or revoked refresh session requires reconnecting.
+
+Administrators can browse connected libraries immediately. Grant hosts access under **Accounts and access**. **Allow hosts to share book files** starts off; enable it only for a library you want to share from. Grimmory's native connection can import supported primary EPUB, PDF, and single-file audio editions; folder-based audiobooks and comic archives are not imported.
+
+### File configuration
+
+Existing file-based catalogs still work and appear as read-only connections in Admin. Custom adapters use this method:
 
 1. Copy `config/catalogs.example.json` to `config/catalogs.json` and `config/catalog.env.example` to `config/catalog.env`; both copies are ignored by Git. Keep only the entries you want.
 2. Replace each example address with one the container can reach: a LAN address, or a service name only if you attach Book Club to that provider's Docker network.
@@ -89,11 +101,11 @@ For Node, point `BOOK_CLUB_CATALOG_CONFIG` at the local file and export the cred
 | Audiobookshelf | `type: "audiobookshelf"`, Audiobookshelf base URL, `libraryId` for a books library, and `tokenEnv` for an API key | Browse and search the configured library using the permissions of that key. [Audiobookshelf API keys](https://audiobookshelf.org/docs/documentation/server-management/api-keys/) |
 | HTTP plugin | `type: "book-club"`, the adapter endpoint URL and an optional bearer token or Basic credentials | Bring catalogs from another service using the [catalog adapter contract](../protocol/BOOK-CLUB.md). |
 
-Library connections are the operator's: they live in this file and its environment variables and are never shown in the browser or returned by the API. Only an administrator sees the configured libraries, by id, name and type, and grants individual hosts access to individual libraries in **Admin**. A granted host browses that library's titles from a club they host and may nominate or import from it; members never see a library catalog, only the titles and copies shared into their clubs. Revoking a grant stops new browsing and imports and prevents an import that is still running from publishing; copies already shared stay until the host or an administrator removes them from the reading. Source credentials, media URLs, cover URLs, and upstream identifiers stay on the homelab side of the connection.
+Saved credentials are never returned to a browser. Administrators see the addresses and library choices for browser-managed connections and grant individual hosts access in **Admin**. File-configured connections expose only their id, name and type. A granted host browses that library's titles from a club they host and may nominate or import from it; members never see a library catalog, only the titles and copies shared into their clubs. Revoking a grant stops new browsing and imports and prevents an import that is still running from publishing; copies already shared stay until the host or an administrator removes them from the reading. Source credentials, media URLs, cover URLs, and upstream identifiers stay on the homelab side of the connection.
 
 ## Host a copy for a reading
 
-1. Set "shareFiles": true in the entries of your catalog configuration that the operator allows club hosts to use for file sharing. The example config starts with file sharing off. Use catalogs and books you have permission to share.
+1. Enable **Allow hosts to share book files** when connecting a library, or set "shareFiles": true in its catalog configuration entry. The example config starts with file sharing off. Use catalogs and books you have permission to share.
 2. In **Admin**, make the club's host a host, grant them the library, and allow copy sharing for their profile. Administrators can import without either grant.
 3. As the club host, open **Library** in the browser, find the edition, and choose **Share ebook for current reading** or **Share audiobook for current reading**. You can also choose the copy while starting a new catalog reading.
 4. Members can download from **Club copy**. Enve for iOS imports and links the copy using **Download Club Copy**. The browser downloads individual files with the session cookie, and the audiobook manifest gives compatible clients the track order.

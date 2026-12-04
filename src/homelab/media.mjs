@@ -13,6 +13,13 @@ const hostRead = `EXISTS (SELECT 1 FROM reads JOIN clubs ON reads.club_id = club
 const publishable = `EXISTS (SELECT 1 FROM accounts WHERE id = ? AND disabled_at IS NULL AND (role = 'admin' OR (can_host = 1
   AND EXISTS (SELECT 1 FROM catalog_grants WHERE account_id = accounts.id AND catalog_id = ?))))`;
 const copyDirectory = /^copy-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/u;
+// Retry can never extend retention past six hours from the original import.
+const retryWindow = 1_800_000;
+const retryCeiling = 21_600_000;
+const permanentFailures = new Set([404, 413, 422]);
+const busy = () => new HTTPError(409, "A club copy is already importing. Try again when it finishes.", "copy_busy");
+const retryUnavailable = () => new HTTPError(410,
+  "This earlier selection can no longer be retried. Browse the library and choose the book again.", "retry_unavailable");
 
 function fileName(value, extension, index, count) {
   const clean = [...value.replace(/[^\p{L}\p{M}\p{N} .()_'-]/gu, " ")].slice(0, 55).join("").trim().replace(/^[. ]+|[. ]+$/gu, "");
@@ -28,8 +35,9 @@ function byteRange(header, length) {
   return Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 && end >= start && start < length ? { start, end } : null;
 }
 
-export function createMediaStore(DB, root, maxBytes) {
+export function createMediaStore(DB, root, maxBytes, { now = Date.now } = {}) {
   mkdirSync(root, { recursive: true, mode: 0o700 });
+  // read -> { message, retry? }. retry = { club, catalog, source, selection, acceptedAt, expiresAt }; never serialized.
   const errors = new Map();
   let job;
   let sweep;
@@ -97,7 +105,12 @@ export function createMediaStore(DB, root, maxBytes) {
     } catch (error) {
       if (!current.controller.signal.aborted) {
         while (errors.size >= 128) errors.delete(errors.keys().next().value);
-        errors.set(current.read, error instanceof HTTPError ? error.message : "The club copy import failed. Check the source and try again.");
+        const message = error instanceof HTTPError ? error.message : "The club copy import failed. Check the source and try again.";
+        const retryable = current.source && !(error instanceof HTTPError && permanentFailures.has(error.status));
+        errors.set(current.read, { message, ...(retryable ? { retry: {
+          club, catalog, source: current.source, selection, acceptedAt: current.acceptedAt,
+          expiresAt: Math.min(now() + retryWindow, current.acceptedAt + retryCeiling),
+        } } : {}) });
       }
     } finally {
       if (!saved) await rm(directory, { recursive: true, force: true }).catch(() => {});
@@ -106,14 +119,40 @@ export function createMediaStore(DB, root, maxBytes) {
     }
   }
 
+  // The live retry context for a read, or null. Expired contexts are dropped; the failure message stays.
+  function pending(read) {
+    const entry = errors.get(read);
+    if (!entry?.retry) return null;
+    if (entry.retry.expiresAt > now()) return entry.retry;
+    delete entry.retry;
+    return null;
+  }
+
+  // source: the catalog instance the selection came from. Only attempts started with it can be retried.
+  function start(read, club, owner, selection, catalog, source, acceptedAt = now()) {
+    if (job) throw busy();
+    errors.delete(read);
+    job = { read, id: randomUUID(), controller: new AbortController(), source, acceptedAt };
+    job.finished = capture(job, club, owner, selection, catalog);
+  }
+
   return {
     collect,
-    status: (read) => ({ importing: job?.read === read, error: errors.get(read) ?? null }),
-    start(read, club, owner, selection, catalog) {
-      if (job) throw new HTTPError(409, "A club copy is already importing. Try again when it finishes.");
-      errors.delete(read);
-      job = { read, id: randomUUID(), controller: new AbortController() };
-      job.finished = capture(job, club, owner, selection, catalog);
+    start,
+    status: (read) => ({ importing: job?.read === read, error: errors.get(read)?.message ?? null }),
+    // Callers receive the catalog identity for their own permission checks, never the selection closure.
+    retryContext(read) {
+      const context = pending(read);
+      return context ? { club: context.club, catalog: context.catalog, source: context.source } : null;
+    },
+    discardRetry(read) {
+      if (errors.get(read)?.retry) delete errors.get(read).retry;
+    },
+    // Restarts the exact accepted selection. The caller has already checked the current account, club, read and grant against source.
+    retry(read, club, owner, source) {
+      const context = pending(read);
+      if (!context || context.club !== club || context.source !== source) throw retryUnavailable();
+      start(read, club, owner, context.selection, context.catalog, context.source, context.acceptedAt);
     },
     async remove(read, club, owner) {
       const allowed = run("SELECT 1 WHERE " + hostRead + ")", owner, read, club).first();
@@ -128,6 +167,7 @@ export function createMediaStore(DB, root, maxBytes) {
         job.controller.abort();
         await job.finished;
       }
+      errors.clear();
       await sweep;
     },
     async download(manifest, index, request) {

@@ -602,8 +602,8 @@ test("an existing database upgrades in place and keeps its nominations, moments 
   legacy.exec("CREATE TABLE book_club_migrations (name TEXT PRIMARY KEY)");
   const migrations = new URL("../migrations/", import.meta.url);
   const names = (await readdir(migrations)).filter((name) => /^\d+_[a-z_]+\.sql$/u.test(name)).sort();
-  assert.equal(names.at(-1), "0011_together.sql");
-  for (const name of names.slice(0, -1)) {
+  assert.ok(names.includes("0011_together.sql"));
+  for (const name of names.filter((name) => name < "0011_together.sql")) {
     legacy.exec(await readFile(new URL(name, migrations), "utf8"));
     legacy.prepare("INSERT INTO book_club_migrations VALUES (?)").run(name);
   }

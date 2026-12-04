@@ -21,13 +21,13 @@ Pick a book, set a reading plan, and talk about it as you go. Members can bring 
 
 ## Features
 
-- Private clubs with invitations, reading checkpoints, and optional progress sharing.
+- Private clubs with invitations, unlimited-use welcome links, reading checkpoints, and optional progress sharing.
 - Chapter discussions, quotes, predictions, and spoiler controls.
 - Book nominations, voting, and a queue for upcoming reads.
 - Reading sessions, meeting polls, calendar export, and in-app reminders.
 - Personal shelves, a private journal, and a year in review.
 - A browser reader for shared EPUBs, PDFs, and audiobooks.
-- Optional catalogs from Audiobookshelf, Grimmory, OPDS, or a custom adapter.
+- Connect Grimmory or Audiobookshelf with your usual username and password, or add an OPDS catalog.
 
 The server stores its data in SQLite and keeps shared book files alongside it. Members do not give the club their personal library-server credentials.
 
@@ -54,7 +54,7 @@ docker compose up --build -d
 docker compose exec book-club node src/homelab/setup.mjs --name "Your name" --username you
 ```
 
-The setup command prompts for a password and prints a recovery key. Keep the key somewhere safe, then open [localhost:8794](http://localhost:8794) and sign in. In **Admin**, invite your readers and choose who can host clubs.
+The setup command prompts for a password and prints a recovery key. Keep the key somewhere safe, then open [localhost:8794](http://localhost:8794) and sign in. In **Admin**, invite your readers and choose who can host clubs. Open **Libraries** to connect Grimmory, Audiobookshelf, or OPDS without editing server files.
 
 For a direct Node installation, use Node 24 or newer. No npm packages are needed to run the server:
 

@@ -75,8 +75,17 @@ function requiredSecret(key, env) {
 }
 
 async function fetchUpstream(url, authorization, accept, signal) {
-  const headers = { Accept: accept, "Accept-Encoding": "identity", ...(authorization ? { Authorization: authorization } : {}) };
+  const resolve = typeof authorization === "function" ? authorization : () => authorization;
+  const credential = await resolve();
+  const headers = { Accept: accept, "Accept-Encoding": "identity", ...(credential ? { Authorization: credential } : {}) };
   let response = await fetch(url, { signal, redirect: "manual", headers });
+  if (response.status === 401 && typeof authorization === "function") {
+    await response.body?.cancel();
+    const renewed = await resolve(true, credential);
+    if (renewed) headers.Authorization = renewed;
+    else delete headers.Authorization;
+    response = await fetch(url, { signal, redirect: "manual", headers });
+  }
   for (let redirects = 0; [301, 302, 303, 307, 308].includes(response.status); redirects++) {
     await response.body?.cancel();
     const target = catalogURL(response.headers.get("location"), url);
@@ -134,13 +143,14 @@ function parseOPDS(contents) {
     return {
       links: feed.links ?? [],
       search: (feed.links ?? []).find(hasRel("search")),
-      publications: groups.flatMap((group) => group.publications ?? []).map(({ metadata, links = [] }) => ({
+      publications: groups.flatMap((group) => group.publications ?? []).map(({ metadata, links = [], images = [] }) => ({
         id: metadata?.identifier,
         title: name(metadata?.title),
         author: name(metadata?.author),
         series: name(metadata?.belongsTo?.series ?? metadata?.belongsTo?.collection),
         format: mediaFormat(links, metadata?.["@type"]),
         links,
+        images,
       })),
       navigation: groups.flatMap((group) => group.navigation ?? []).map((link) => ({ title: name(link.title), href: link.href })),
     };
@@ -151,7 +161,8 @@ function parseOPDS(contents) {
   for (const { id, title, author, links } of feed.entries) {
     const acquisition = links.filter((link) => /^https?:\/\/opds-spec\.org\/acquisition(?:\/|$)/u.test(link.rel ?? ""));
     if (acquisition.length) {
-      publications.push({ id, title, author, format: mediaFormat(acquisition), links: acquisition });
+      publications.push({ id, title, author, format: mediaFormat(acquisition), links: acquisition,
+        images: links.filter((link) => /^https?:\/\/opds-spec\.org\/image(?:\/thumbnail)?$/u.test(link.rel ?? "")) });
     } else {
       const link = links.find((link) => /application\/(?:atom\+xml|opds\+json)/u.test(link.type ?? ""));
       if (link) navigation.push({ title, href: link.href });
@@ -197,7 +208,8 @@ async function opds(source, query, state, authorization, grimmory) {
     }
   }
   return {
-    publications: feed.publications.map((item) => ({ ...item, files: directFiles(item.links, document.url) })),
+    publications: feed.publications.map((item) => ({ ...item, files: directFiles(item.links, document.url),
+      cover: (item.images ?? []).map((image) => catalogURL(image.href, document.url)).find(Boolean) })),
     navigation: feed.navigation.map(({ title, href }) => ({ title, state: catalogURL(href, document.url)?.href })).filter((item) => item.state),
     next: catalogURL(feed.links.find(hasRel("next"))?.href, document.url)?.href,
   };
@@ -223,9 +235,44 @@ async function audiobookshelf(source, query, state, authorization) {
       format: media.duration > 0 || media.numAudioFiles > 0 || media.audioFiles?.length ? "audiobook" : media.ebookFile ? "ebook" : "unknown",
       audio: media.numTracks > 0 || media.duration > 0 || media.audioFiles?.length > 0,
       ebook: !!media.ebookFile || ["epub", "pdf"].includes(media.ebookFormat),
+      cover: media.coverPath && typeof id === "string" && /^[a-z0-9_-]{1,100}$/iu.test(id) ?
+        baseEndpoint(source.url, "api/items/" + encodeURIComponent(id) + "/cover") : null,
     })),
     next: !query && Number.isSafeInteger(data.total) && data.total > (page + 1) * pageSize ? page + 1 : undefined,
   };
+}
+
+async function grimmory(source, query, state, authorization) {
+  const page = state ?? 0;
+  const url = baseEndpoint(source.url, "api/v1/app/books");
+  url.searchParams.set("libraryId", source.libraryId);
+  url.searchParams.set("page", String(page));
+  url.searchParams.set("size", String(pageSize));
+  if (query) url.searchParams.set("search", query);
+  const data = JSON.parse((await fetchDocument(url, authorization)).contents);
+  if (!Array.isArray(data.content)) throw new Error("Invalid Grimmory response.");
+  return {
+    publications: data.content.filter((item) => String(item?.libraryId) === source.libraryId && Number.isSafeInteger(item.id) && item.id > 0).map((item) => {
+      const extension = /\.([a-z0-9]+)$/iu.exec(item.primaryFileName ?? "")?.[1].toLowerCase();
+      const format = fileTypes[extension]?.[0] ?? (item.primaryFileType === "AUDIOBOOK" ? "audiobook" : "unknown");
+      return { id: String(item.id), title: item.title, author: name(item.authors), series: item.seriesName, format,
+        cover: baseEndpoint(source.url, "api/v1/media/book/" + item.id + (format === "audiobook" ? "/audiobook-thumbnail" : "/thumbnail")),
+        files: Object.hasOwn(fileTypes, extension) ? [{ extension }] : [] };
+    }),
+    next: data.hasNext === true ? page + 1 : undefined,
+  };
+}
+
+async function grimmoryFiles(source, rawID, format, authorization) {
+  const path = "api/v1/books/" + encodeURIComponent(rawID);
+  const book = JSON.parse((await fetchDocument(baseEndpoint(source.url, path), authorization)).contents);
+  if (String(book.libraryId) !== source.libraryId) throw new HTTPError(404, "This book is unavailable in the connected library.");
+  const file = book.primaryFile;
+  const extension = /\.([a-z0-9]+)$/iu.exec(file?.fileName ?? "")?.[1].toLowerCase();
+  if (file?.folderBased || !Object.hasOwn(fileTypes, extension) || fileTypes[extension][0] !== format) {
+    throw new HTTPError(422, "This edition contains an unsupported file type.");
+  }
+  return { files: [{ extension, url: baseEndpoint(source.url, path + "/download") }] };
 }
 
 async function external(source, query, state, authorization) {
@@ -306,9 +353,36 @@ function downloadSource({ url, extension }, authorization) {
   };
 }
 
+async function coverImage(url, authorization) {
+  try {
+    const { response } = await fetchUpstream(url, authorization, "image/jpeg, image/png, image/webp", AbortSignal.timeout(8000));
+    const reader = response.body.getReader();
+    const chunks = [];
+    let length = 0;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        length += value.byteLength;
+        if (length > 2_097_152) throw new Error("Cover exceeds image limit.");
+        chunks.push(value);
+      }
+    } finally { await reader.cancel().catch(() => {}); }
+    const bytes = Buffer.concat(chunks);
+    const type = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff ? "image/jpeg" :
+      bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ? "image/png" :
+      bytes.subarray(0, 4).toString() === "RIFF" && bytes.subarray(8, 12).toString() === "WEBP" ? "image/webp" : null;
+    if (!type) throw new Error("Unsupported cover image.");
+    return new Response(bytes, { headers: { "Content-Type": type, "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" } });
+  } catch { throw new HTTPError(404, "This cover is unavailable."); }
+}
+
 export function loadCatalogs(file, env = process.env) {
   if (!file) return new Map();
-  const entries = JSON.parse(readFileSync(file, "utf8"));
+  return createCatalogs(JSON.parse(readFileSync(file, "utf8")), env);
+}
+
+export function createCatalogs(entries, env = process.env, resolveAuthorization) {
   if (!Array.isArray(entries) || entries.length > 32) throw new Error("Catalog configuration must be a list of up to 32 sources.");
   const catalogs = new Map();
   for (const item of entries) {
@@ -320,15 +394,18 @@ export function loadCatalogs(file, env = process.env) {
       throw new Error("A catalog entry has an invalid id, name, type or URL.");
     }
     if (item.tokenEnv && (item.usernameEnv || item.passwordEnv)) throw new Error("Choose one catalog authentication method.");
-    const authorization = item.tokenEnv ? "Bearer " + requiredSecret(item.tokenEnv, env) :
+    const authorization = resolveAuthorization ? resolveAuthorization(item) : item.tokenEnv ? "Bearer " + requiredSecret(item.tokenEnv, env) :
       item.usernameEnv || item.passwordEnv ? "Basic " + Buffer.from(
         requiredSecret(item.usernameEnv, env) + ":" + requiredSecret(item.passwordEnv, env), "utf8").toString("base64") : null;
-    if (type === "audiobookshelf" && (!string(item.libraryId, 128) || !authorization?.startsWith("Bearer "))) {
+    if (type === "audiobookshelf" && (!string(item.libraryId, 128) || !(typeof authorization === "function" || authorization?.startsWith("Bearer ")))) {
       throw new Error("Audiobookshelf requires a library ID and a bearer token environment variable.");
     }
-    const source = { id, name: label, type, url: type === "grimmory" ? baseEndpoint(url, "api/v1/opds/catalog") : url, libraryId: item.libraryId };
+    const nativeGrimmory = type === "grimmory" && item.api === true;
+    if (nativeGrimmory && !/^[1-9][0-9]{0,15}$/u.test(item.libraryId ?? "")) throw new Error("Grimmory requires a library ID.");
+    const source = { id, name: label, type, url: type === "grimmory" && !nativeGrimmory ? baseEndpoint(url, "api/v1/opds/catalog") : url, libraryId: item.libraryId };
     const cursors = new Map();
     const selections = new Map();
+    const covers = new Map();
     const canShare = item.shareFiles === true && type !== "book-club";
     const issue = (state, query) => {
       if (state === undefined || state === null) return null;
@@ -339,6 +416,11 @@ export function loadCatalogs(file, env = process.env) {
     };
     catalogs.set(id, {
       ...source,
+      cover(publicationID) {
+        const image = covers.get(publicationID);
+        if (!image || image.expiry <= Date.now()) throw new HTTPError(404, "This cover is unavailable. Browse the library again.");
+        return coverImage(image.url, authorization);
+      },
       ...(canShare ? { acquire(publicationID, format) {
         const choice = selections.get(publicationID);
         if (!choice || choice.expiry <= Date.now() || !choice.formats.includes(format)) {
@@ -348,7 +430,7 @@ export function loadCatalogs(file, env = process.env) {
           title: choice.title, format,
           async files() {
             const { files, timing = null } = type === "audiobookshelf" ? await absFiles(source, choice.rawID, format, authorization) :
-              { files: choice.files.filter(({ extension }) => fileTypes[extension][0] === format).slice(0, 1) };
+              nativeGrimmory ? await grimmoryFiles(source, choice.rawID, format, authorization) : { files: choice.files.filter(({ extension }) => fileTypes[extension][0] === format).slice(0, 1) };
             return { sources: files.map((file) => downloadSource(file, authorization)), timing };
           },
         };
@@ -361,11 +443,17 @@ export function loadCatalogs(file, env = process.env) {
         try {
           const state = position?.state;
           const page = type === "audiobookshelf" ? await audiobookshelf(source, query, state, authorization) :
+            nativeGrimmory ? await grimmory(source, query, state, authorization) :
             type === "book-club" ? await external(source, query, state, authorization) :
             await opds(source, query, state, authorization, type === "grimmory");
           const publications = page.publications.slice(0, 100).filter(Boolean).flatMap((record) => {
             const book = publication(id, record);
             if (!book) return [];
+            if (record.cover instanceof URL && record.cover.origin === source.url.origin) {
+              while (covers.size >= 1024) covers.delete(covers.keys().next().value);
+              covers.set(book.id, { url: record.cover, expiry: Date.now() + 900_000 });
+              book.coverAvailable = true;
+            }
             if (!canShare) return [book];
             const shareableFormats = type === "audiobookshelf" && typeof record.id === "string" && /^[a-z0-9_-]{1,100}$/iu.test(record.id) ?
               [record.ebook && "ebook", record.audio && "audiobook"].filter(Boolean) :

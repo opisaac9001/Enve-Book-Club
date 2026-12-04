@@ -1,5 +1,6 @@
 import { HTTPError, passFilter, response, text } from "./http.mjs";
 import { activeMember, clubAccess, manages } from "./permissions.mjs";
+import { live } from "./social.mjs";
 
 const emojis = new Set(["❤️", "😂", "😮", "👏", "📚"]);
 const visible = `NOT EXISTS (SELECT 1 FROM blocks WHERE (account_id = ? AND blocked_id = posts.author_id) OR
@@ -13,6 +14,16 @@ const postAuthors = `FROM posts JOIN accounts ON accounts.id = posts.author_id
   LEFT JOIN memberships ON memberships.club_id = ? AND memberships.account_id = posts.author_id`;
 // (read, club, club, user, user)
 const promptOwner = `EXISTS (SELECT 1 FROM reads WHERE reads.id = ? AND reads.club_id = ? AND reads.closed_at IS NULL) AND ${manages}`;
+const postIDPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
+// (read, checkpoint, user, user, user, read, user, thread, club, user): an active member's own cursor and the oldest
+// later post by someone else that they can see in the same thread. Observers who are not members get no row.
+const catchUpQuery = `SELECT marker.seen_at AS seenAt, marker.seen_post_id AS seenPostID,
+  (SELECT posts.id FROM posts WHERE posts.read_id = ? AND posts.checkpoint_id IS ? AND posts.author_id <> ? AND ${visible}
+    AND (posts.created_at, posts.id) > (COALESCE(marker.seen_at, -1), COALESCE(marker.seen_post_id, ''))
+    ORDER BY posts.created_at, posts.id LIMIT 1) AS firstUnreadPostID
+  FROM (SELECT 1) AS viewer LEFT JOIN discussion_cursors AS marker
+    ON marker.read_id = ? AND marker.account_id = ? AND marker.thread_id = ?
+  WHERE ${activeMember}`;
 
 async function checkpointFor(c, read, thread) {
   if (thread === "general") return null;
@@ -36,13 +47,13 @@ async function discussion(c, club, read, thread) {
   if (c.method === "GET") {
     const before = c.url.searchParams.get("before") ?? "";
     const focus = c.url.searchParams.get("focus");
-    if (focus !== null && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(focus)) {
+    if (focus !== null && !postIDPattern.test(focus)) {
       throw new HTTPError(400, "The discussion post ID is invalid.");
     }
     const source = /^(\d{1,16})\.([a-f0-9-]{36})$/u.exec(before);
     if (before && !source) throw new HTTPError(400, "The page cursor is invalid.");
     const cursor = source ? [Number(source[1]), source[2]] : [Number.MAX_SAFE_INTEGER, ""];
-    const [scope, page, reactionRows, prompts, focusedRows] = await c.batch([
+    const [scope, page, reactionRows, prompts, markers, focusedRows] = await c.batch([
       c.sql(`SELECT 1 WHERE ${clubAccess}`, club, c.user, c.user),
       c.sql(`SELECT ${postFields} ${postAuthors}
         WHERE posts.read_id = ? AND posts.checkpoint_id IS ? AND (posts.created_at, posts.id) < (?, ?) AND ${visible}
@@ -54,6 +65,7 @@ async function discussion(c, club, read, thread) {
         OR (posts.id = ? AND posts.read_id = ? AND posts.checkpoint_id IS ? AND ${visible})) AND ${reactionsVisible}`,
         read, checkpoint, ...cursor, c.user, c.user, focus, read, checkpoint, c.user, c.user, c.user, c.user),
       c.sql("SELECT body, updated_at AS updatedAt FROM discussion_prompts WHERE read_id = ? AND thread_id = ?", read, thread),
+      c.sql(catchUpQuery, read, checkpoint, c.user, c.user, c.user, read, c.user, thread, club, c.user),
       ...(focus ? [c.sql(`SELECT ${postFields} ${postAuthors}
         WHERE posts.id = ? AND posts.read_id = ? AND posts.checkpoint_id IS ? AND ${visible}`,
         club, focus, read, checkpoint, c.user, c.user)] : []),
@@ -67,8 +79,11 @@ async function discussion(c, club, read, thread) {
     const posts = page.results.slice(0, 40).map((post) => presentedPost(post, reactions.get(post.id) ?? [], c.user));
     const last = posts.at(-1);
     const focused = focusedRows?.results[0];
+    const marker = markers.results[0];
     return response({ posts, before: page.results.length > posts.length ? `${last.createdAt}.${last.id}` : null,
       archived: state.closedAt != null, discussionTools: true, prompt: prompts.results[0] ?? null,
+      ...(marker ? { catchUp: { seenAt: marker.seenAt ?? null, seenPostID: marker.seenPostID ?? null,
+        firstUnreadPostID: marker.firstUnreadPostID ?? null } } : {}),
       ...(focus ? { focusedPost: focused ? presentedPost(focused, reactions.get(focused.id) ?? [], c.user) : null } : {}) });
   }
   if (c.method === "POST") {
@@ -140,6 +155,32 @@ async function changePrompt(c, club, read, thread) {
   return response({ ok: true });
 }
 
+// Catching up is private to the member: the cursor only moves forward, and only to a post they can see in this thread.
+async function markSeen(c, club, read, thread) {
+  await c.requireMembership(club, "member");
+  await c.requireRead(club, read);
+  const checkpoint = await checkpointFor(c, read, thread);
+  const { postID } = await c.body();
+  if (typeof postID !== "string" || !postIDPattern.test(postID)) throw new HTTPError(400, "The discussion post ID is invalid.");
+  const session = live(c);
+  const [target, , markers] = await c.batch([
+    c.sql(`SELECT 1 FROM posts WHERE id = ? AND read_id = ? AND checkpoint_id IS ? AND ${visible}`, postID, read, checkpoint, c.user, c.user),
+    c.sql(`INSERT INTO discussion_cursors (read_id, account_id, thread_id, checkpoint_id, seen_at, seen_post_id, updated_at)
+      SELECT ?, ?, ?, ?, created_at, id, ? FROM posts
+      WHERE id = ? AND read_id = ? AND checkpoint_id IS ? AND ${visible} AND ${activeMember} AND ${session.sql}
+      ON CONFLICT(read_id, account_id, thread_id) DO UPDATE SET seen_at = excluded.seen_at, seen_post_id = excluded.seen_post_id,
+        updated_at = excluded.updated_at
+      WHERE (excluded.seen_at, excluded.seen_post_id) > (discussion_cursors.seen_at, discussion_cursors.seen_post_id)`,
+    read, c.user, thread, checkpoint, c.now, postID, read, checkpoint, c.user, c.user, club, c.user, ...session.args),
+    c.sql(`SELECT seen_at AS seenAt, seen_post_id AS seenPostID FROM discussion_cursors
+      WHERE read_id = ? AND account_id = ? AND thread_id = ? AND ${activeMember} AND ${session.sql}`,
+    read, c.user, thread, club, c.user, ...session.args),
+  ]);
+  if (!target.results.length) throw new HTTPError(404, "This post is unavailable.");
+  if (!markers.results.length) throw new HTTPError(409, "The club changed. Refresh and try again.");
+  return response(markers.results[0]);
+}
+
 async function revealPost(c, club, read, id) {
   const [posts, reactions] = await c.batch([
     c.sql(`SELECT ${postFields} ${postAuthors}
@@ -158,6 +199,7 @@ export async function discussionRoutes(c) {
   if (segment === "threads" && subroute === "prompt" && c.path.length === 7 && ["PUT", "DELETE"].includes(c.method)) {
     return changePrompt(c, club, read, id);
   }
+  if (segment === "threads" && subroute === "seen" && c.path.length === 7 && c.method === "PUT") return markSeen(c, club, read, id);
   if (segment !== "posts" || c.path.length > 7) return null;
   if (!subroute && c.method === "PATCH") return editPost(c, club, read, id);
   const { manager } = await c.requireMembership(club, !subroute && ["GET", "DELETE"].includes(c.method) ? false : "member");

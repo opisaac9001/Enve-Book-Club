@@ -11,7 +11,7 @@ Security fixes target the current `main` branch.
 - Registration defaults to invitations. The first administrator is created through the operator's setup CLI.
 - Browser sign-in stays on loopback until a public origin is configured. Use HTTPS for remote deployments.
 - Preserve HttpOnly cookie sessions, CSRF checks, origin validation, password hashing, sign-in throttling, role checks, and account revocation behavior.
-- Catalog credentials belong to the operator's configuration and environment. They must not reach browsers, API responses, or logs.
+- Only administrators can connect library servers. Normal Grimmory and Audiobookshelf passwords are exchanged for tokens and are not saved. OPDS credentials and provider tokens are stored in an owner-readable file beside the database, or supplied through operator configuration. Saved secrets must never appear in API responses or logs. Connection details are visible only to administrators.
 - Treat uploaded and imported book content as untrusted. Preserve the archive limits, sanitization, and content security policies in the reader.
 - Private journals and reading positions are access-controlled by the application. The server operator can read the database and backups; this is not end-to-end encryption.
 - Development fixture servers are local test tools, not deployment entry points.

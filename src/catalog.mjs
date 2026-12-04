@@ -9,13 +9,24 @@ export async function grantedCatalogs(c) {
 }
 
 export async function catalogRoutes(c) {
-  const [root, club, section, sourceID] = c.path;
-  if (root !== "clubs" || !club || section !== "catalog" || c.path.length > 4 || c.method !== "GET") return null;
+  const [root, club, section, sourceID, publicationID, resource] = c.path;
+  const cover = c.path.length === 6 && resource === "cover" && /^[a-f0-9]{64}$/u.test(publicationID);
+  if (root !== "clubs" || !club || section !== "catalog" || (c.path.length > 4 && !cover) || c.method !== "GET") return null;
   await c.requireMembership(club, true);
   const sources = await grantedCatalogs(c);
   if (!sourceID) return response({ sources: sources.map(({ id, name, type }) => ({ id, name, type })) });
   const source = sources.find((entry) => entry.id === sourceID);
   if (!source) throw new HTTPError(404, "This catalog is unavailable.");
+  if (cover) {
+    if (!source.cover) throw new HTTPError(404, "This cover is unavailable.");
+    await c.rateLimit("catalog-cover", c.user, 240, 60_000);
+    const image = await source.cover(publicationID);
+    c.now = Date.now();
+    await c.authenticate();
+    await c.requireMembership(club, true);
+    if (!(await grantedCatalogs(c)).includes(source)) throw new HTTPError(404, "This catalog is unavailable.");
+    return image;
+  }
   await c.rateLimit("catalog", c.user, 60, 60_000);
   const query = text(c.url.searchParams.get("q"), 120, false) ?? "";
   const cursor = text(c.url.searchParams.get("cursor"), 4096, false);

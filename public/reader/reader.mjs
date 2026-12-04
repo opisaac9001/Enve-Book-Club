@@ -15,6 +15,7 @@ const subtitle = document.querySelector("#subtitle");
 const back = document.querySelector("#back");
 const selectionBar = document.querySelector("#selection");
 const selectionNote = document.querySelector("#selection-note");
+const loading = document.querySelector("#loading");
 // Same width as the beside rule in reader.css.
 const beside = matchMedia("(min-width: 60rem)");
 
@@ -92,7 +93,13 @@ function downloads() {
     node("a", { href: fileURL(file.index), download: file.name }, `Download ${file.name} (${fileSize(file.bytes)})`))));
 }
 
-function explain(title, detail, { link = [appLink(), "Back to the club"] } = {}) {
+function preparing(on) {
+  loading.hidden = !on;
+  stage.inert = on;
+}
+
+function explain(title, detail, { link = [appLink(), "Back to the reading page"] } = {}) {
+  preparing(false);
   view = null;
   foot.hidden = true;
   stage.setAttribute("aria-busy", "false");
@@ -177,11 +184,11 @@ async function checkIn(step) {
 }
 
 // An audiobook keeps playing: its club links open another tab.
-function clubLink(extra, text) {
-  return node("a", { class: "link-button", href: appLink(extra), ...(kind === "audio" ? { target: "_blank", rel: "noopener" } : {}) }, text);
+function clubLink(extra, text, attributes = {}) {
+  return node("a", { class: "link-button", href: appLink(extra), ...attributes, ...(kind === "audio" ? { target: "_blank", rel: "noopener" } : {}) }, text);
 }
 
-const discussLink = (thread, text) => clubLink({ section: "Discussion", thread }, text);
+const discussLink = (thread, text, attributes) => clubLink({ section: "Discussion", thread }, text, attributes);
 
 function contentsPanel() {
   const entries = view?.contents() ?? [];
@@ -217,6 +224,17 @@ function clubPanel() {
     announce(sharing?.epoch ? "The club can now see how far you are." : "Sharing stopped and your shared progress was cleared.");
   }));
   return [
+    node("nav", { class: "away", "aria-label": "Club pages" },
+      node("div", { class: "row" }, clubLink({}, "Reading page"), discussLink("general", "General discussion")),
+      kind === "audio" && node("p", { class: "quiet" }, "Club pages open in a new tab, so listening carries on.")),
+    node("section", {}, node("h3", {}, "Checkpoints"),
+      reading.checkpoints.length ? node("ol", { class: "steps" }, reading.checkpoints.map((step) => node("li", { class: step.id === next?.id ? "next" : undefined },
+        node("div", { class: "row" }, node("strong", {}, step.label), done.has(step.id) && node("span", { class: "badge" }, "Checked in"),
+          step.id === next?.id && node("span", { class: "badge" }, "Next")),
+        step.dueAt && node("span", { class: "quiet" }, "Due " + new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(step.dueAt)),
+        node("div", { class: "row" },
+          takingPart && !done.has(step.id) && button("Check in", () => checkIn(step), { "aria-label": "Check in at " + step.label }),
+          discussLink(step.id, "Discuss", { "aria-label": "Discuss " + step.label + " on the club page" }))))) : node("p", { class: "quiet" }, "This reading has no checkpoints.")),
     node("section", {}, node("h3", {}, "Your place"),
       node("p", { class: "quiet" }, features.has("reader-positions") ?
         "Where you stop is saved for you alone. The website and its API never show it to hosts, administrators or other members. Whoever operates this server can still read its database and backups." :
@@ -230,21 +248,12 @@ function clubPanel() {
       node("label", { class: "check" }, share, node("span", {}, "Share how far I am with this club")),
       node("p", { class: "quiet" }, "Off by default. When on, members see only a percentage, never the page or passage. Turning it off clears what was shared." +
         (kind === "audio" ? " For audiobooks the percentage is listening time through the whole book, and is only sent once every part’s length is known." : ""))),
-    node("section", {}, node("h3", {}, "Checkpoints"),
-      reading.checkpoints.length ? node("ol", { class: "steps" }, reading.checkpoints.map((step) => node("li", { class: step.id === next?.id ? "next" : undefined },
-        node("div", { class: "row" }, node("strong", {}, step.label), done.has(step.id) && node("span", { class: "badge" }, "Checked in"),
-          step.id === next?.id && node("span", { class: "badge" }, "Next")),
-        step.dueAt && node("span", { class: "quiet" }, "Due " + new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(step.dueAt)),
-        node("div", { class: "row" },
-          takingPart && !done.has(step.id) && button("Check in", () => checkIn(step), { "aria-label": "Check in at " + step.label }),
-          discussLink(step.id, "Discuss"))))) : node("p", { class: "quiet" }, "This reading has no checkpoints."),
-      node("div", { class: "row" }, discussLink("general", "General discussion"))),
     node("section", {}, node("h3", {}, "Files"), node("p", { class: "quiet" }, "Downloads are for your own reading as a member of this club."), downloads()),
   ];
 }
 
 // [title, contents, button name when it differs]
-const panels = { contents: ["Contents", contentsPanel], display: ["Display", displayPanel], club: ["Club", clubPanel],
+const panels = { contents: ["Contents", contentsPanel], display: ["Display", displayPanel], club: ["Club plan", clubPanel],
   discuss: ["Passage conversations", () => [talk.element], "Discuss"] };
 
 function renderPanel() {
@@ -325,6 +334,7 @@ async function download(file) {
     progress.value = Math.min(file.bytes, received);
     count.textContent = `${fileSize(received)} of ${fileSize(file.bytes)}`;
   }
+  preparing(true);
   return new Blob(chunks);
 }
 
@@ -362,6 +372,7 @@ async function open(saved) {
   } else {
     return explain("This file can’t be opened in the browser", "The browser reader opens EPUB and PDF books and plays MP3 and M4A/M4B audiobooks.");
   }
+  preparing(false);
   stage.setAttribute("aria-busy", "false");
   if (view.footer) foot.replaceChildren(...view.footer);
   foot.hidden = !view.footer;
@@ -390,6 +401,7 @@ async function boot() {
     return explain("This link doesn’t point to a book", "Open a club’s reading and choose “Read in browser” or “Listen in browser”.", { link: ["/", "Go to your clubs"] });
   }
   back.href = appLink();
+  back.textContent = "← Reading page";
   try {
     me = await api("me");
   } catch (error) {
@@ -416,7 +428,6 @@ async function boot() {
     if (error.status === 404) return explain("This reading is unavailable", "It may have been removed, or you may no longer be a member of the club.", { link: ["/", "Go to your clubs"] });
     throw error;
   }
-  back.textContent = "← " + club.name;
   heading.textContent = reading.read.title;
   subtitle.textContent = [reading.read.author, club.name].filter(Boolean).join(" · ");
   document.title = reading.read.title + " · Reader";

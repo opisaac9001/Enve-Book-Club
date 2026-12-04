@@ -123,14 +123,15 @@ class ClubRequest {
 async function discovery(c, env) {
   return response({ name: "book club: by Enve", protocol: "book-club", version: "1.0-draft", api: "/v1",
     registration: await registrationPolicy(c), source: env.BOOK_CLUB_SOURCE_URL ?? defaultSourceURL,
-    features: ["clubs", "club-feed", "reading-plans", "progress", "discussions", "discussion-prompts", "post-spoilers", "votes", "notes",
-      "registration-policy", "signup-invitations", "instance-admin", "roles", "post-editing", "club-reports",
+    features: ["clubs", "club-feed", "reading-plans", "progress", "discussions", "discussion-catch-up", "discussion-prompts", "post-spoilers", "votes", "notes",
+      "registration-policy", "signup-invitations", "unlimited-invitations", "instance-admin", "roles", "post-editing", "club-reports",
       "social-profiles", "follows", "books", "shelves", "social-feed", "notifications",
       "club-home", "reading-moments", "club-scrapbook", "reading-sessions", "edition-mapping",
       "welcome-invitations", "meeting-polls", "plan-templates", "reminders", "journal", "reading-goals", "year-review", "instance-diagnostics",
       "reading-map", "quiet-rooms", "read-queue", "nomination-reasons",
+      ...(env.CONNECTIONS ? ["catalog-connections"] : []),
       ...(env.PASSWORDS ? ["password-accounts"] : []), ...(env.BROWSER ? ["browser-sessions"] : []),
-      ...(env.CATALOGS?.size ? ["catalogs"] : []), ...(env.CLUB_MEDIA ? ["hosted-copies", readerFeature, "passage-moments"] : [])] });
+      ...(env.CATALOGS?.size ? ["catalogs"] : []), ...(env.CLUB_MEDIA ? ["hosted-copies", "copy-import-retry", readerFeature, "continue-reading", "passage-moments"] : [])] });
 }
 
 async function moderation(c) {

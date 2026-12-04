@@ -75,8 +75,31 @@ async function save(c, club, read) {
   return response({ position: { copyID, fileIndex: input.fileIndex, kind: input.kind, fraction, page, locator, audioSeconds, observedAt: observed, updatedAt: c.now } });
 }
 
+// The caller's newest place in an open read of a club they belong to, on the copy it was saved against. Only the caller's own active
+// membership counts — an administrator's reach into other clubs does not — and nothing that locates the place in the book is returned.
+async function continueReading(c) {
+  if (!c.env.CLUB_MEDIA) return response({ reading: null });
+  const session = live(c);
+  const row = await c.first(`SELECT clubs.id AS clubID, clubs.name AS clubName, reads.id AS readID, reads.title AS title, reads.author AS author,
+      reader_positions.kind AS kind, reader_positions.fraction AS fraction, next.label AS nextLabel, next.due_at AS nextDueAt
+    FROM reader_positions
+    JOIN reads ON reads.id = reader_positions.read_id AND reads.closed_at IS NULL
+    JOIN clubs ON clubs.id = reads.club_id
+    JOIN memberships ON memberships.club_id = clubs.id AND memberships.account_id = reader_positions.account_id AND memberships.state = 'active'
+    JOIN hosted_copies ON hosted_copies.read_id = reads.id AND hosted_copies.id = reader_positions.copy_id
+    LEFT JOIN checkpoints AS next ON next.id = (SELECT checkpoints.id FROM checkpoints WHERE checkpoints.read_id = reads.id
+      AND NOT EXISTS (SELECT 1 FROM completions WHERE completions.checkpoint_id = checkpoints.id AND completions.account_id = reader_positions.account_id)
+      ORDER BY checkpoints.sort_order LIMIT 1)
+    WHERE reader_positions.account_id = ? AND ${session.sql}
+    ORDER BY reader_positions.observed_at DESC, reader_positions.read_id LIMIT 1`, c.user, ...session.args);
+  if (!row) return response({ reading: null });
+  const { nextLabel, nextDueAt, ...reading } = row;
+  return response({ reading: { ...reading, nextCheckpoint: nextLabel == null ? null : { label: nextLabel, dueAt: nextDueAt } } });
+}
+
 export async function readerRoutes(c) {
   const [root, club, section, read, resource] = c.path;
+  if (root === "me" && club === "continue-reading" && c.path.length === 2 && c.method === "GET") return continueReading(c);
   if (root !== "clubs" || !club || section !== "reads" || !read || resource !== "position" || c.path.length !== 5) return null;
   if (!["GET", "PUT", "DELETE"].includes(c.method)) return null;
   if (!c.env.CLUB_MEDIA) throw new HTTPError(404, "This instance does not host club copies.", "reader_unavailable");

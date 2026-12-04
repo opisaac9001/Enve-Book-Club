@@ -1,3 +1,5 @@
+import { createConnections } from "/connections.mjs";
+import { continueReading } from "/continue-reading.mjs";
 import { createJournal } from "/journal.mjs";
 import { createOnboarding } from "/onboarding.mjs";
 import { browserZone, createPlanning, fromZonedInput, zonedDateTime } from "/planning.mjs";
@@ -10,6 +12,7 @@ const status = document.querySelector("#status");
 const sourceLink = document.querySelector("#source");
 const skipLink = document.querySelector("#skip");
 const announcer = document.querySelector("#announcer");
+const copyRequests = new Map();
 let discovery;
 let me = null;
 let screen = "signin";
@@ -22,6 +25,9 @@ let section = "Reading";
 let thread = "general";
 let revealThread = false;
 let discussionPath;
+// Pages of the current thread, newest first. Every render requests them again so older pages are re-authorized too.
+let discussionPages = 1;
+// A linked post shown above the thread: from the Club Feed or a copied link (#…&post=<id>).
 let feedDiscussion;
 let revealedPosts = new Set();
 let revealNotes = false;
@@ -35,6 +41,9 @@ let sourceID;
 let catalogQuery = "";
 let catalogFormat = "";
 let catalogCursor;
+let catalogTrail = [];
+let catalogPick;
+let catalogRefocus = false;
 let startDraft;
 let lastInvitation;
 let toastTimer;
@@ -96,6 +105,11 @@ let carriedFocus;
 let keyboardUser = false;
 let roomSeen;
 let announced;
+let navOpen = false;
+let routeMode = "replace";
+
+// The sidebar is a disclosure that stays open on wide screens and starts closed on narrow ones.
+const wideLayout = matchMedia("(min-width: 721px)");
 
 const has = (feature) => discovery.features.includes(feature);
 const palettes = ["ember", "moss", "ocean", "plum", "slate", "honey", "rose", "ink"];
@@ -120,9 +134,10 @@ function avatar(person, size) {
     glyphs[icon] ? node("span", { class: "glyph" }, glyphs[icon]) : initials(person.name));
 }
 
+const toneOf = (id) => palettes[[...id].reduce((total, character) => total + character.charCodeAt(0), 0) % palettes.length];
+
 function memberAvatar(id, name) {
-  const tone = palettes[[...id].reduce((total, character) => total + character.charCodeAt(0), 0) % palettes.length];
-  return node("span", { class: "avatar small tone-" + tone, "aria-hidden": "true" }, initials(name));
+  return node("span", { class: "avatar small tone-" + toneOf(id), "aria-hidden": "true" }, initials(name));
 }
 
 function personRow(person, ...trailing) {
@@ -286,6 +301,8 @@ function repaint(region, signature, build) {
 
 const title = (text) => node("h2", {}, text);
 const quiet = (text) => node("p", { class: "quiet" }, text);
+const pageHeader = (eyebrow, heading, ...extra) => node("header", { class: "page-header" },
+  eyebrow && node("span", { class: "eyebrow" }, eyebrow), node("h1", {}, heading), extra);
 const panel = (...children) => node("section", { class: "panel" }, ...children);
 const line = (...children) => node("div", { class: "line" }, ...children);
 const list = (items) => node("ul", { class: "rows" }, items.map((item) => node("li", {}, item)));
@@ -339,6 +356,12 @@ function button(text, action, attributes = {}) {
   const control = node("button", { type: "button", ...attributes }, text);
   control.addEventListener("click", () => perform(control, action));
   return control;
+}
+
+function actionRow(element, previous, ...other) {
+  const submit = element.querySelector('button[type="submit"]');
+  element.append(line(previous, submit, other));
+  return element;
 }
 
 function form(text, action, ...contents) {
@@ -431,6 +454,7 @@ function signedOut() {
   composerAudience = "followers";
   revealedSocial = new Set();
   drafts.clear();
+  copyRequests.clear();
   feedFilter = "all";
   feedCursor = undefined;
   feedPage = undefined;
@@ -452,10 +476,7 @@ function signedOut() {
   editingEvent = false;
   editingHome = false;
   startDraft = undefined;
-  sourceID = undefined;
-  catalogQuery = "";
-  catalogFormat = "";
-  catalogCursor = undefined;
+  resetCatalog();
   profileID = undefined;
   bookID = undefined;
   scrapbookReadID = undefined;
@@ -468,6 +489,7 @@ function signedOut() {
   journal.reset();
   together.reset();
   setup.resetFirstClub();
+  connections.reset();
   roomSeen = undefined;
   screen = "signin";
 }
@@ -514,8 +536,11 @@ async function signedIn() {
     clubID = welcomeClub;
     section = defaultClubSection();
   } else if (has("social-feed")) section = "Home";
-  await reloadClubs();
-  if (applyLocation()) await render();
+  await reloadClubs(false);
+  // A session that expired keeps its address, so signing in again returns to the same page.
+  if (!welcomeClub) applyRoute();
+  routeMode = "replace";
+  await render();
 }
 
 const hashParam = (name) => new URLSearchParams(location.hash.slice(1)).get(name) ?? "";
@@ -615,6 +640,7 @@ function resetPanel() {
 
 function resetDiscussion() {
   discussionPath = undefined;
+  discussionPages = 1;
   revealThread = false;
   revealedPosts = new Set();
   reply = undefined;
@@ -632,6 +658,16 @@ function resetMoments() {
   editingMoment = undefined;
   reportingMoment = undefined;
   revealedMoments = new Set();
+}
+
+function resetCatalog() {
+  sourceID = undefined;
+  catalogQuery = "";
+  catalogFormat = "";
+  catalogCursor = undefined;
+  catalogTrail = [];
+  catalogPick = undefined;
+  catalogRefocus = false;
 }
 
 function resetRead() {
@@ -673,10 +709,7 @@ function selectClub(id) {
   readID = undefined;
   section = defaultClubSection();
   startDraft = undefined;
-  sourceID = undefined;
-  catalogQuery = "";
-  catalogFormat = "";
-  catalogCursor = undefined;
+  resetCatalog();
   eventID = undefined;
   showPastEvents = false;
   editingEvent = false;
@@ -686,15 +719,17 @@ function selectClub(id) {
   resetRead();
 }
 
-async function reloadClubs() {
+async function reloadClubs(paint = true) {
   clubs = await api("clubs");
   if (observed && clubs.some(({ id }) => id === observed.id)) observed = undefined;
   if (!clubID || (!clubs.some(({ id }) => id === clubID) && observed?.id !== clubID)) {
     const previous = section;
+    // A club that is gone is replaced in the address rather than leaving a history entry that leads nowhere.
+    if (clubID) routeMode = "replace";
     selectClub(clubs[0]?.id);
     if (standaloneSections.includes(previous)) section = previous;
   }
-  await render();
+  if (paint) await render();
 }
 
 const roleName = (role) => role === "admin" ? "Administrator" : role === "host" ? "Host" : "Member";
@@ -741,7 +776,7 @@ function clubsPanel() {
     invitationDetails: (response, revoke) => onboarding.clubInvitationDetails(response,
       { registration: discovery.registration, admin: me.role === "admin" && has("welcome-invitations"), revoke }),
   }) : panel(title("Start a club"), quiet("Only hosts start clubs. An administrator of this instance can make your profile a host."));
-  return node("div", { class: "stack" }, node("header", {}, node("span", { class: "eyebrow" }, "Read together"), node("h1", {}, "Clubs")),
+  return node("div", { class: "stack" }, pageHeader("Your clubs", "Clubs"),
     node("div", { class: "pair" }, joinPanel(), start));
 }
 
@@ -771,25 +806,47 @@ function openBook(id) {
   return go("Book");
 }
 
+// Moves focus to the new page's heading once a closed menu no longer holds the control that was used.
+function landOnPage() {
+  window.scrollTo(0, 0);
+  focusContent({ preventScroll: true });
+}
+
+const placeNames = { Book: "Books", Profile: "People", "Manage clubs": "Clubs", Admin: "Administration" };
+
 function sidebar() {
-  const current = (name) => ({ "aria-current": section === name ? "page" : undefined });
-  const clubButton = (club, observing) => button(club.name, () => {
-    selectClub(club.id);
-    return render();
-  }, { "aria-current": club.id === clubID && !standaloneSections.includes(section) ? "page" : undefined,
-    "aria-label": observing ? club.name + ", viewing as administrator" : undefined });
-  return node("aside", { class: "sidebar" },
-    node("nav", { "aria-label": "Community" },
-      has("social-feed") && button("Home", () => go("Home", () => { feedCursor = undefined; resetSocial(); }), current("Home")),
-      has("books") && button("Books", () => go("Books", () => { bookPage = undefined; }), { "aria-current": ["Books", "Book"].includes(section) ? "page" : undefined }),
-      has("social-profiles") && button("People", () => go("People"), { "aria-current": ["People", "Profile"].includes(section) ? "page" : undefined }),
-      has("club-feed") && button("Club Feed", () => go("Club Feed", () => { feedPage = undefined; }), current("Club Feed"))),
-    title("Your clubs"),
-    node("nav", { "aria-label": "Your clubs" }, clubs.map((club) => clubButton(club)),
-    observed && clubButton(observed, true),
-    button(canOwnClubs() ? "Start or join a club" : "Join a club", () => go("Manage clubs"), current("Manage clubs")),
-    button("My notes", () => go("My notes", () => { notePage = undefined; }), current("My notes")),
-    has("journal") && button("Journal", () => go("Journal"), current("Journal"))));
+  const here = (...names) => ({ "aria-current": names.includes(section) ? "page" : undefined });
+  // On a narrow screen the menu closes after a choice, and focus moves to the page it opened.
+  const choose = (action) => async () => {
+    const collapsing = !wideLayout.matches;
+    if (collapsing) navOpen = false;
+    await action();
+    if (collapsing) landOnPage();
+  };
+  const item = (text, action, attributes) => node("li", {}, button(text, choose(action), attributes));
+  const inClub = !standaloneSections.includes(section);
+  const clubItem = (club, observing) => item([node("span", { class: "club-mark tone-" + toneOf(club.id), "aria-hidden": "true" }),
+    node("span", {}, club.name)], () => { selectClub(club.id); return render(); },
+  { "aria-current": club.id === clubID && inClub ? "page" : undefined, "aria-label": observing ? club.name + ", viewing as administrator" : undefined });
+  const navGroup = (id, text, items) => items.some(Boolean) && node("div", { class: "nav-group", role: "group", "aria-labelledby": id },
+    node("p", { class: "nav-label", id }, text), node("ul", {}, items));
+  const currentClub = clubs.find(({ id }) => id === clubID) ?? (observed?.id === clubID ? observed : null);
+  const place = inClub ? currentClub?.name ?? "Clubs" : placeNames[section] ?? section;
+  const menu = node("details", { class: "site-nav", open: wideLayout.matches || navOpen || undefined },
+    node("summary", {}, node("span", {}, "Menu"), node("span", { class: "sr-only" }, ", current page: "), node("span", { class: "site-nav-place" }, place)),
+    node("nav", { "aria-label": "Main" },
+      navGroup("nav-community", "Community", [
+        has("social-feed") && item("Home", () => go("Home", () => { feedCursor = undefined; resetSocial(); }), here("Home")),
+        has("books") && item("Books", () => go("Books", () => { bookPage = undefined; }), here("Books", "Book")),
+        has("social-profiles") && item("People", () => go("People"), here("People", "Profile")),
+        has("club-feed") && item("Club Feed", () => go("Club Feed", () => { feedPage = undefined; }), here("Club Feed"))]),
+      navGroup("nav-clubs", "Your clubs", [...clubs.map((club) => clubItem(club)), observed && clubItem(observed, true),
+        item(canOwnClubs() ? "Start or join a club" : "Join a club", () => go("Manage clubs"), { class: "nav-quiet", ...here("Manage clubs") })]),
+      navGroup("nav-reading", "Your reading", [
+        item("My notes", () => go("My notes", () => { notePage = undefined; }), here("My notes")),
+        has("journal") && item("Journal", () => go("Journal"), here("Journal"))])));
+  menu.addEventListener("toggle", () => { if (!wideLayout.matches) navOpen = menu.open; });
+  return node("aside", { class: "sidebar" }, menu);
 }
 
 function day(value) {
@@ -824,12 +881,13 @@ async function clubFeed() {
   const params = new URLSearchParams();
   if (feedPage) params.set("before", feedPage);
   const { events, before } = await api("me/feed" + (params.size ? "?" + params : ""));
-  return panel(title("Club Feed"), events.length ? list(events.map((event) => node("article", { class: "between" },
-    node("div", {}, node("strong", {}, feedHeadline(event)), quiet(event.clubName + " · " + day(event.createdAt))),
-    button(event.discussion ? "Open discussion" : "Open " + event.clubName, () => openFeedEvent(event))))) :
-    quiet("Activity from your clubs will appear here."),
-  line(feedPage && button("Newest activity", () => { feedPage = undefined; return render(); }),
-    before && button("Older activity", () => { feedPage = before; return render(); })));
+  return node("div", { class: "stack" }, pageHeader("Community", "Club Feed"),
+    panel(events.length ? list(events.map((event) => node("article", { class: "between" },
+      node("div", {}, node("strong", {}, feedHeadline(event)), quiet(event.clubName + " · " + day(event.createdAt))),
+      button(event.discussion ? "Open discussion" : "Open " + event.clubName, () => openFeedEvent(event))))) :
+      emptyState("📚", "No club activity yet", "Activity from your clubs will appear here."),
+    line(feedPage && button("Newest activity", () => { feedPage = undefined; return render(); }),
+      before && button("Older activity", () => { feedPage = before; return render(); }))));
 }
 
 function bookPicker(selected, onPick, options = {}) {
@@ -905,7 +963,8 @@ function composer() {
   quiet("Mention someone with @username. Only people who can already see the post are notified."));
   sync();
   describeBook();
-  return node("section", { class: "composer" }, node("h2", {}, "Share with your readers"), share,
+  return node("details", { class: "composer", open: isDirty("composer") || Boolean(composerBook) },
+    node("summary", {}, "Write a post"), share,
     bookPicker(composerBook, (book) => { composerBook = book; describeBook(); }));
 }
 
@@ -1076,8 +1135,9 @@ async function focusedPostPanel() {
 async function socialHome() {
   const params = new URLSearchParams({ filter: feedFilter });
   if (feedCursor) params.set("before", feedCursor);
-  const focused = await focusedPostPanel();
-  const page = await api("social/feed?" + params);
+  const [focused, page, resume] = await Promise.all([
+    focusedPostPanel(), api("social/feed?" + params), continueReading(ui),
+  ]);
   const posts = page.posts.filter(({ id }) => id !== focusPost);
   const { before } = page;
   const filters = node("div", { class: "filters", role: "group", "aria-label": "Feed filter" },
@@ -1085,10 +1145,11 @@ async function socialHome() {
       button(text, () => { feedFilter = value; feedCursor = undefined; return render(); }, { "aria-pressed": String(feedFilter === value) })));
   const empty = feedFilter === "following" ? emptyState("✦", "Nothing from the people you follow yet", "Find readers under People, or widen the filter.") :
     feedFilter === "clubs" ? emptyState("📚", "No club posts yet", "Posts shared to a club show up here for its members.") :
-    emptyState("🪶", "A quiet start", "Share what you’re reading above, or follow a few people to fill this up.");
+    emptyState("🪶", "No posts yet", "Write a post or find readers to follow under People.");
   return node("div", { class: "stack" },
-    node("header", {}, node("span", { class: "eyebrow" }, "Home"), node("h1", {}, "Reading together")),
+    pageHeader("Community", "Home"),
     focused,
+    resume,
     composer(),
     node("div", { class: "toolbar" }, filters, feedCursor && button("Newest", () => { feedCursor = undefined; return render(); })),
     await postList(posts, empty),
@@ -1105,7 +1166,7 @@ async function booksScreen() {
   const [{ books, before }, shelf] = await Promise.all([api("books" + (params.size ? "?" + params : "")),
     has("shelves") ? api("me/shelf?status=current") : { shelf: [] }]);
   return node("div", { class: "stack" },
-    node("header", {}, node("span", { class: "eyebrow" }, "Books"), node("h1", {}, "Books on this instance")),
+    pageHeader("Community", "Books"),
     shelf.shelf.length > 0 && panel(title("You’re reading"), node("div", { class: "shelf" }, shelf.shelf.map((entry) => cover(entry.book, { open: () => openBook(entry.book.pageID) })))),
     panel(form("Search", (data) => { bookQuery = data.get("q").trim(); bookPage = undefined; return render(); },
       input("Search titles and authors", "q", { type: "search", value: bookQuery, maxlength: 120 })),
@@ -1164,7 +1225,7 @@ async function bookScreen() {
   const canLinkEditions = page.canLink;
   const shelfBook = shelf?.book ?? book;
   const myReview = posts.find((post) => post.kind === "review" && post.author.id === me.id);
-  const header = node("header", { class: "book" }, cover(book, { large: true }), node("div", {},
+  const header = node("header", { class: "book page-header" }, cover(book, { large: true }), node("div", {},
     node("span", { class: "eyebrow" }, "Book"), node("h1", {}, book.title),
     quiet([book.author, book.isbn && "ISBN " + book.isbn].filter(Boolean).join(" · ")),
     node("div", { class: "meta" }, reviewSummary.count > 0 ? [stars(Math.round(reviewSummary.average)), quiet(count(reviewSummary.count, "review") + " you can see")] : quiet("No reviews you can see yet"),
@@ -1237,7 +1298,7 @@ async function peopleScreen() {
         button("View profile", () => openProfile(person.id), { "aria-label": "View " + person.name })))) :
         emptyState("🔍", "No one matches “" + peopleQuery + "”", "Try part of a name or username."));
     }, input("Name or username", "q", { type: "search", value: peopleQuery, minlength: 2, maxlength: 60, required: true })), results);
-  if (!follows) return node("div", { class: "stack" }, node("header", {}, node("span", { class: "eyebrow" }, "People"), node("h1", {}, "Readers")), search);
+  if (!follows) return node("div", { class: "stack" }, pageHeader("Community", "People"), search);
   const personList = (people, actions, empty) => people.length ? list(people.map((person) => node("div", { class: "between" },
     node("div", { class: "person" }, avatar(person), node("div", {}, button(person.name, () => openProfile(person.id), { class: "link" }), person.username && quiet("@" + person.username))),
     line(actions(person))))) : quiet(empty);
@@ -1258,8 +1319,7 @@ async function peopleScreen() {
         await render();
       }, { class: "danger", "aria-label": "Remove follower " + person.name }), "Nobody follows you yet. Followers only see what you choose to share with them.")));
   return node("div", { class: "stack" },
-    node("header", {}, node("span", { class: "eyebrow" }, "People"), node("h1", {}, "Readers"),
-      quiet("Blocking and discoverability live under Settings → Privacy.")),
+    pageHeader("Community", "People", quiet("Blocking and discoverability live under Settings → Privacy.")),
     requests, search, network);
 }
 
@@ -1277,7 +1337,7 @@ async function profileScreen() {
   if (profileTab === "shelf" && profileShelfStatus) params.set("status", profileShelfStatus);
   const content = profileTab === "shelf" ? await api("profiles/" + profileID + "/shelf" + (params.size ? "?" + params : "")) :
     await api("profiles/" + profileID + "/posts" + (params.size ? "?" + params : ""));
-  const header = node("header", { class: "person" }, avatar(profile, "large"), node("div", {},
+  const header = node("header", { class: "person page-header" }, avatar(profile, "large"), node("div", {},
     node("span", { class: "eyebrow" }, self ? "Your profile" : "Profile"), node("h1", {}, profile.name),
     quiet([profile.username && "@" + profile.username, count(profile.counts.followers, "follower"), profile.counts.following + " following", count(profile.counts.posts, "post")].filter(Boolean).join(" · ")),
     profile.bio && node("p", { class: "pre" }, profile.bio),
@@ -1383,8 +1443,8 @@ async function notificationsScreen() {
       data.before && button("Older", () => { notificationsPage = data.before; return render(); })));
   }
   return node("div", { class: "stack" },
-    node("header", {}, node("span", { class: "eyebrow" }, "Notifications"), node("h1", {}, unread ? count(unread, "unread notification") : "Notifications"),
-      quiet("Everything stays inside this instance. There is no email or push delivery.")),
+    pageHeader("Your account", "Notifications",
+      quiet([unread ? count(unread, "unread notification") : "Nothing unread", "Everything stays inside this instance. There is no email or push delivery."].join(" · "))),
     toolbar, body);
 }
 
@@ -1407,8 +1467,16 @@ function fileSize(bytes) {
   return new Intl.NumberFormat(undefined, { style: "unit", unit, maximumFractionDigits: 1 }).format(bytes / divisor);
 }
 
-function hostCopy(club, id, source, book, format) {
-  return api(readPath(club, id) + "/copy", "POST", { sourceID: source, publicationID: book.id, format });
+async function hostCopy(club, id, sourceID, publicationID, format) {
+  const request = { sourceID, publicationID, format };
+  copyRequests.delete(id);
+  try {
+    await api(readPath(club, id) + "/copy", "POST", request);
+  } catch (error) {
+    if (error.status === 401) throw error;
+    if (copyRequests.size >= 24) copyRequests.delete(copyRequests.keys().next().value);
+    copyRequests.set(id, { request, message: error.message, busy: error.code === "copy_busy" });
+  }
 }
 
 function startRead(club) {
@@ -1416,9 +1484,18 @@ function startRead(club) {
   const current = club.reads.find(({ closedAt }) => closedAt == null);
   const chosen = Boolean(draft.pollID || draft.queueEntryID);
   const key = "start-read:" + club.id + ":" + (draft.queueEntryID ?? draft.pollID ?? draft.id ?? "manual");
-  const cancel = () => { startDraft = undefined; drafts.delete(key); section = chosen ? "Next book" : "Reading"; return render(); };
-  return panel(title(chosen ? "Start “" + draft.title + "”" : "Start a reading"),
-    !chosen && quiet("Enter the book yourself, or pick one from a library you have been granted in the Library tab."),
+  const fromLibrary = !chosen && Boolean(draft.sourceID);
+  const cancel = () => {
+    startDraft = undefined;
+    drafts.delete(key);
+    section = chosen ? "Next book" : fromLibrary ? "Library" : "Reading";
+    catalogRefocus = fromLibrary;
+    return render();
+  };
+  return panel(title(chosen ? "Start “" + draft.title + "”" : "Choose the book"),
+    !chosen && !fromLibrary && [quiet("Enter the book yourself, or pick one from a library you have been granted."),
+      line(button("Choose from library", () => { section = "Library"; return render(); }))],
+    fromLibrary && quiet("Chosen from the library. Cancel returns to your selection there."),
     current && node("p", { class: "notice" }, "Starting this book finishes “" + current.title + "” for the whole club and moves it to History."),
     draftForm(key, "Start reading", async (data) => {
       const checkpoints = data.get("checkpoints").split("\n").map((text) => text.trim()).filter(Boolean).map((label) => ({ label }));
@@ -1445,21 +1522,14 @@ function startRead(club) {
           checkpoints, pollID: draft.pollID ?? null,
         });
       }
-      let copyError;
       const format = data.get("hostFormat");
-      if (format) {
-        try {
-          await hostCopy(club, result.id, draft.sourceID, draft, format);
-        } catch (error) {
-          copyError = error;
-        }
-      }
+      if (format) await hostCopy(club, result.id, draft.sourceID, draft.id, format);
       startDraft = undefined;
+      catalogPick = undefined;
       readID = result.id;
       section = "Reading";
       resetRead();
       await reloadClubs();
-      if (copyError) toast("Reading started, but the club copy couldn’t be imported. " + copyError.message, true);
     }, input("Book title", "title", { value: draft.title, maxlength: 160, required: true, readonly: chosen }),
     input("Author", "author", { value: draft.author, maxlength: 120, readonly: chosen }),
     area("Checkpoints, one per line", "checkpoints", "", { maxlength: 2400 }),
@@ -1507,6 +1577,7 @@ async function hostedCopyPanel(club, reading, hosting) {
   const initial = hosting ? await api(base) : { copy: hostedCopy };
   if (!initial.copy && !initial.importing && !manager) return null;
   const view = panel();
+  let retryError;
 
   function schedule(state) {
     setTimeout(() => { if (view.isConnected) refresh(state); }, 2000);
@@ -1525,7 +1596,34 @@ async function hostedCopyPanel(club, reading, hosting) {
   }
 
   function paint(state, refreshError) {
-    const { copy, importing, error } = state;
+    const { copy, importing, error, retry } = state;
+    if (importing) copyRequests.delete(read.id);
+    const declined = manager && !read.closedAt && copyRequests.get(read.id);
+    const problem = declined?.message ?? retryError ?? error;
+    const source = declined ? declined.request.sourceID : retry?.sourceID;
+    const retryButton = canShareCopies() && !read.closedAt && (declined ? declined.busy : retry) &&
+      button("Retry import", async () => {
+        retryError = undefined;
+        if (declined) {
+          const { sourceID, publicationID, format } = declined.request;
+          await hostCopy(club, read.id, sourceID, publicationID, format);
+        } else {
+          try {
+            await api(base + "/retry", "POST");
+          } catch (error) {
+            if (error.status === 401) throw error;
+            retryError = error.message;
+          }
+        }
+        await refresh(state, true);
+      }, { class: "primary" });
+    const libraryButton = source && me.role === "admin" && has("catalog-connections") &&
+      button(retry?.sourceName && !declined ? "Check " + retry.sourceName : "Check library connection", async () => {
+        await go("Admin", () => { adminTab = "libraries"; });
+        const heading = document.getElementById("library-connection-" + source);
+        heading?.focus({ preventScroll: true });
+        heading?.scrollIntoView({ block: "center" });
+      });
     view.replaceChildren(...[title("Club copy"),
       copy ? node("div", {},
         node("strong", {}, copy.title), quiet(copyFacts(copy)),
@@ -1537,7 +1635,10 @@ async function hostedCopyPanel(club, reading, hosting) {
           node("div", {}, file.name, quiet(fileSize(file.bytes))), downloadLink(base, copy, file)))))
         : quiet(importing ? "The club copy will be available when the import is complete." : "Members can bring their own copies."),
       importing && node("p", { role: "status" }, copy ? "Importing a replacement copy…" : "Importing the club copy…"),
-      error && manager && node("p", { role: "status" }, error),
+      problem && manager && !importing && node("div", { class: "copy-problem" },
+        node("strong", {}, "The club copy wasn’t imported"),
+        node("p", { role: "status" }, problem),
+        line(retryButton, libraryButton)),
       refreshError && [quiet(refreshError), button("Check status", () => refresh(state, true))],
       manager && !canShareCopies() && !copy && quiet("Sharing copies needs the separate “Shares copies” permission from an administrator."),
       line(
@@ -1548,6 +1649,7 @@ async function hostedCopyPanel(club, reading, hosting) {
         manager && copy && !importing && button("Remove club copy", async () => {
           if (!confirm("Remove the hosted copy for this reading? Members’ saved downloads will remain on their devices.")) return;
           await api(base, "DELETE");
+          copyRequests.delete(read.id);
           await render();
         }, { class: "danger" }))].flat(Infinity).filter((child) => child != null && child !== false));
     if (importing && !refreshError) schedule(state);
@@ -1575,6 +1677,15 @@ async function readingMapPanel(club, reading) {
       toast("Checked in at " + step.label + ".");
     },
     openSession: (id) => openSession(club.id, id) }) };
+}
+
+// The member's next unchecked checkpoint, shown wherever the current book is introduced.
+function nextStep(reading, member) {
+  if (!member || reading.read.closedAt || !reading.checkpoints.length) return null;
+  const done = new Set(reading.completions.filter(({ accountID }) => accountID === me.id).map(({ checkpointID }) => checkpointID));
+  const next = reading.checkpoints.find(({ id }) => !done.has(id));
+  return node("p", { class: "next-step" }, next ? ["Next checkpoint: ", node("strong", {}, next.label), next.dueAt ? " · due " + day(next.dueAt) : ""] :
+    "You’ve checked in at every checkpoint.");
 }
 
 function readingPanels(club, reading, copyPanel, map = {}) {
@@ -1622,33 +1733,36 @@ function readingPanels(club, reading, copyPanel, map = {}) {
         }), completed.has(step.id) && node("span", { class: "quiet" }, "Completed"))))) : quiet("There are no checkpoints for this reading."),
     planTools);
   const tools = [readingPlan, positionPanel].filter(Boolean);
+  const actions = line(member && has("journal") && button("Write in my journal", () => {
+    journal.startEntry({ read: { id: read.id, title: read.title, clubID: club.id, clubName: club.name } });
+    return go("Journal");
+  }), manager && button("Start another reading", () => { section = "Start reading"; return render(); }));
   return node("div", { class: "stack" },
-    panel(node("div", { class: "between" },
-      node("div", {}, node("span", { class: "eyebrow" }, read.closedAt ? "Past reading" : "Now reading"), title(read.title), read.author && quiet(read.author)),
-      line(member && has("journal") && button("Write in my journal", () => {
-        journal.startEntry({ read: { id: read.id, title: read.title, clubID: club.id, clubName: club.name } });
-        return go("Journal");
-      }), manager && button("Start another reading", () => { section = "Start reading"; return render(); })))),
+    node("section", { class: "panel feature" }, node("div", { class: "book" }, cover(read),
+      node("div", {}, node("span", { class: "eyebrow" }, read.closedAt ? "Past reading" : "Now reading"), title(read.title), read.author && quiet(read.author),
+        nextStep(reading, member), actions.childElementCount > 0 && actions))),
     copyPanel, map.note, map.view,
     tools.length === 2 ? node("div", { class: "pair" }, tools) : tools);
 }
 
 function discussionPrompt(path, prompt, canEdit) {
   if (!prompt && !canEdit) return null;
+  const editor = canEdit && form("Save prompt", async (data) => {
+    await api(path + "/prompt", "PUT", { body: data.get("body") });
+    await render();
+  }, area("Discussion prompt", "body", prompt?.body ?? "", { required: true, maxlength: 1000 }));
+  if (!prompt) return node("details", {}, node("summary", {}, "Pin a prompt"), editor);
   return node("section", { class: "discussion-prompt" },
     node("h3", {}, "Pinned prompt"),
-    prompt && node("p", { class: "pre" }, prompt.body),
+    node("p", { class: "pre" }, prompt.body),
     canEdit && node("details", {},
-      node("summary", {}, prompt ? "Edit prompt" : "Add prompt"),
-      form("Save prompt", async (data) => {
-        await api(path + "/prompt", "PUT", { body: data.get("body") });
-        await render();
-      }, area("Discussion prompt", "body", prompt?.body, { required: true, maxlength: 1000 }))),
-    canEdit && prompt && button("Remove prompt", async () => {
-      if (!confirm("Remove the pinned discussion prompt?")) return;
-      await api(path + "/prompt", "DELETE");
-      await render();
-    }, { class: "danger" }));
+      node("summary", {}, "Edit prompt"),
+      actionRow(editor, null,
+        button("Remove prompt", async () => {
+          if (!confirm("Remove the pinned discussion prompt?")) return;
+          await api(path + "/prompt", "DELETE");
+          await render();
+        }, { class: "danger" }))));
 }
 
 function editPostForm(base, post) {
@@ -1676,37 +1790,63 @@ function reportPostForm(base, post) {
   button("Cancel report", () => { reportingPost = undefined; return render(); }));
 }
 
-function discussionPost(club, base, post, archived, reveals) {
+const discussionPostID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
+
+// A link to one post carries only identifiers; whoever opens it is checked by the server like any other thread request.
+function discussionLink(club, read, postID) {
+  const params = new URLSearchParams({ club: club.id, section: sectionSlugs.Discussion, read });
+  if (thread !== "general") params.set("thread", thread);
+  params.set("post", postID);
+  return new URL("#" + params, location.href).href;
+}
+
+async function copyDiscussionLink(link) {
+  try {
+    await navigator.clipboard.writeText(link);
+    toast("Link copied.");
+  } catch {
+    window.prompt("Copy this link to the post", link);
+  }
+}
+
+function discussionPost(club, base, post, archived, reveals, { isNew = false, link } = {}) {
   const own = post.authorID === me.id;
   const member = isMember(club);
   const manager = isManager(club);
-  const article = node("article", {},
-    node("strong", {}, post.authorName), quiet(day(post.createdAt) + (post.editedAt ? " · Edited " + day(post.editedAt) : "")),
+  const copyLink = link && button("Copy link", () => copyDiscussionLink(link), { "aria-label": "Copy link to the post by " + post.authorName });
+  const article = node("article", { class: "discussion-post", tabindex: "-1", "data-post": post.id, "data-focus": "discussion-post:" + post.id,
+    "aria-label": (isNew ? "New post by " : "Post by ") + post.authorName },
+    node("header", { class: "person" }, memberAvatar(post.authorID, post.authorName),
+      node("div", {}, node("strong", {}, post.authorName), isNew && badge("New"),
+        quiet(day(post.createdAt) + (post.editedAt ? " · Edited " + day(post.editedAt) : "")))),
     post.concealed ?
       line(node("span", { class: "quiet" }, "Spoiler hidden."),
-        button("Reveal spoiler", () => { reveals.add(post.id); return render(); })) :
+        button("Reveal spoiler", () => { reveals.add(post.id); return render(); }), copyLink) :
       own && editingPost === post.id ? editPostForm(base, post) :
       [
         post.isSpoiler && line(node("span", { class: "quiet" }, "Contains spoilers"),
           reveals.has(post.id) && button("Hide spoiler", () => {
             reveals.delete(post.id);
             const { id, authorName, createdAt, editedAt } = post;
-            article.replaceWith(discussionPost(club, base, { id, authorName, createdAt, editedAt, concealed: true }, archived, reveals));
+            article.replaceWith(discussionPost(club, base, { id, authorID: post.authorID, authorName, createdAt, editedAt, concealed: true }, archived, reveals, { isNew, link }));
             return render();
           })),
         post.body && node("p", { class: "pre" }, post.body),
         post.passage && node("blockquote", { class: "pre" }, post.passage, post.passageChapter && quiet(post.passageChapter)),
-        line(["❤️", "😂", "😮", "👏", "📚"].map((emoji) => {
+        node("div", { class: "line discussion-actions" }, ["❤️", "😂", "😮", "👏", "📚"].map((emoji) => {
           const reactions = post.reactions.filter((reaction) => reaction.emoji === emoji);
           const enabled = reactions.some(({ accountID }) => accountID === me.id);
           return button(emoji + (reactions.length ? " " + reactions.length : ""), async () => {
             await api(base + "/posts/" + post.id + "/reaction", "PUT", { emoji, enabled: !enabled });
             await render();
           }, { "aria-pressed": String(enabled), "aria-label": "React " + emoji, disabled: !member });
-        }), member && !archived && button("Reply to " + post.authorName, () => {
+        }), member && !archived && button("Reply", async () => {
           reply = post.id;
-          return render();
-        }),
+          refocus("discussion-message");
+          await render();
+          app.querySelector('[data-focus="discussion-message"]')?.scrollIntoView({ block: "nearest" });
+        }, { "aria-label": "Reply to " + post.authorName }),
+        copyLink,
         own && member && !archived && button("Edit", () => { editingPost = post.id; reportingPost = undefined; return render(); },
           { "aria-label": "Edit your post from " + day(post.createdAt) }),
         own && member && button("Delete", async () => {
@@ -1726,6 +1866,20 @@ function discussionPost(club, base, post, archived, reveals) {
   return article;
 }
 
+async function fetchDiscussion(path, focus, pageCount) {
+  const first = await api(path + (focus ? "?" + new URLSearchParams({ focus }) : ""));
+  const posts = new Map(first.posts.map((post) => [post.id, post]));
+  let { before } = first;
+  let pages = 1;
+  while (before && pages < pageCount) {
+    const older = await api(path + "?" + new URLSearchParams({ before }));
+    for (const post of older.posts) if (!posts.has(post.id)) posts.set(post.id, post);
+    ({ before } = older);
+    pages++;
+  }
+  return { ...first, posts: [...posts.values()], before, pages };
+}
+
 async function discussion(club, reading) {
   if (!reading) return panel(title(feedDiscussion ? "This reading is no longer available." : "Choose a reading to start a discussion"));
   const step = reading.checkpoints.find(({ id }) => id === thread);
@@ -1737,18 +1891,22 @@ async function discussion(club, reading) {
     discussionPath = path;
   }
   const member = isMember(club);
-  const tabs = line(["general", ...reading.checkpoints.map(({ id }) => id)].map((id) =>
-    button(id === "general" ? "General discussion" : reading.checkpoints.find((entry) => entry.id === id).label,
-      () => openThread(id), { "aria-pressed": String(thread === id) })));
+  const picker = choices("Discussion thread", "thread", [["general", "General discussion"],
+    ...reading.checkpoints.map(({ id, label }) => [id, label])], thread);
+  picker.classList.add("discussion-picker");
+  picker.addEventListener("change", (event) => perform(null, () => openThread(event.target.value)));
   if (step && !revealThread && !reading.completions.some(({ accountID, checkpointID }) =>
     accountID === me.id && checkpointID === step.id)) {
-    return panel(title("Discussion"), tabs, quiet("Check in at this checkpoint or reveal the discussion when you’re ready for spoilers."),
+    return panel(picker, quiet("Check in at this checkpoint or reveal the discussion when you’re ready for spoilers."),
       button("Reveal discussion", () => { revealThread = true; return render(); }, { class: "primary" }));
   }
   const reveals = revealedPosts;
   const focus = feedDiscussion?.postID;
-  const { posts: page, archived, discussionTools, prompt, focusedPost } =
-    await api(path + (focus ? "?" + new URLSearchParams({ focus }) : ""));
+  const request = version;
+  const loaded = await fetchDiscussion(path, focus, discussionPages);
+  if (request !== version) return panel();
+  discussionPages = loaded.pages;
+  const { posts: page, archived, discussionTools, prompt, focusedPost, catchUp, before } = loaded;
   const posts = focusedPost ? [focusedPost, ...page.filter(({ id }) => id !== focusedPost.id)] : page;
   const currentIDs = new Set(posts.map(({ id }) => id));
   for (const id of reveals) {
@@ -1764,19 +1922,80 @@ async function discussion(club, reading) {
       throw error;
     }
   }))).filter(Boolean);
+  if (request !== version) return panel();
   const currentReply = visiblePosts.find((post) => post.id === reply && !post.concealed);
   if (reveals === revealedPosts) reply = currentReply?.id;
   if (!currentIDs.has(editingPost)) editingPost = undefined;
   if (!currentIDs.has(reportingPost)) reportingPost = undefined;
-  const target = focus && visiblePosts.find(({ id }) => id === focus);
-  const otherPosts = visiblePosts.filter(({ id }) => id !== focus);
-  return node("section", { class: "panel", "data-discussion": true }, title(step?.label ?? "Discussion"), tabs,
+  const byID = new Map(visiblePosts.map((post) => [post.id, post]));
+  const branches = new Map();
+  const topics = [];
+  for (const post of visiblePosts) {
+    if (post.id === focus) continue;
+    if (byID.has(post.parentID)) {
+      if (!branches.has(post.parentID)) branches.set(post.parentID, []);
+      branches.get(post.parentID).push(post);
+    } else {
+      topics.push(post);
+    }
+  }
+  // Matches the server's ordering: a post is new when someone else wrote it after the reader's (createdAt, id) cursor.
+  const after = (post, mark) => post.createdAt > mark.createdAt || (post.createdAt === mark.createdAt && post.id > mark.id);
+  const seen = catchUp?.seenAt == null ? null : { createdAt: catchUp.seenAt, id: catchUp.seenPostID };
+  const isNew = (post) => Boolean(catchUp) && post.authorID !== me.id && (!seen || after(post, seen));
+  const replyThread = (post) => {
+    const children = branches.get(post.id);
+    return [discussionPost(club, base, post, archived, reveals, { isNew: isNew(post), link: discussionLink(club, reading.read.id, post.id) }),
+      children?.length && node("ol", { class: "discussion-replies", "aria-label": "Replies to " + post.authorName },
+        children.toReversed().map((child) => node("li", {}, replyThread(child))))];
+  };
+  const target = focus && byID.get(focus);
+  const closeLink = button("Close linked post", () => { feedDiscussion = undefined; return render(); });
+  // Catching up stops at the newest post actually loaded here, so anything posted since stays unread.
+  const latest = visiblePosts.reduce((newest, post) => !newest || after(post, newest) ? post : newest, undefined);
+  const firstUnread = catchUp?.firstUnreadPostID;
+  const catchUpBar = catchUp && node("div", { class: "line discussion-catch-up", tabindex: "-1", "data-focus": "discussion-catch-up" },
+    firstUnread ? [
+      button("Jump to first unread", async () => {
+        const key = "discussion-post:" + firstUnread;
+        const selector = `[data-focus="${key}"]`;
+        let post = app.querySelector(selector);
+        if (!post) {
+          feedDiscussion = { clubID: club.id, readID: reading.read.id, threadID: thread, postID: firstUnread };
+          readID = reading.read.id;
+          discussionPages = 1;
+          await render();
+          post = app.querySelector(selector);
+        }
+        post?.focus({ preventScroll: true });
+        post?.scrollIntoView({ block: "center" });
+      }),
+      latest && button("Mark caught up", async () => {
+        await api(path + "/seen", "PUT", { postID: latest.id });
+        refocus("discussion-catch-up");
+        await render();
+        toast("Marked as caught up.");
+      }),
+    ] : node("span", { class: "quiet" }, "You’re caught up."));
+  return node("section", { class: "panel", "data-discussion": true }, picker,
+    catchUpBar,
     focus && (target ? node("section", { class: "discussion-prompt" },
-      node("h3", {}, "From Club Feed"), discussionPost(club, base, target, archived, reveals)) :
-      quiet("This post is no longer available.")),
+      node("div", { class: "between" }, node("h3", {}, "Linked post"), closeLink), replyThread(target)) :
+      line(node("span", { class: "quiet" }, "This post is no longer available."), closeLink)),
     discussionTools && discussionPrompt(path, prompt, !archived && isManager(club)),
-    otherPosts.length ? list(otherPosts.map((post) => discussionPost(club, base, post, archived, reveals))) :
+    topics.length ? list(topics.map(replyThread)) :
       !target && quiet("No posts yet."),
+    before && button("Load older posts", async () => {
+      const shown = new Set(visiblePosts.map(({ id }) => id));
+      discussionPages++;
+      await render();
+      // Keyboard and screen-reader users continue from the first post that just arrived.
+      const next = [...app.querySelectorAll("[data-discussion] [data-post]")].find((element) => !shown.has(element.dataset.post));
+      if (next) {
+        next.focus({ preventScroll: true });
+        next.scrollIntoView({ block: "nearest" });
+      }
+    }),
     !member && observerNote(),
     member && !archived && form("Post", async (data) => {
       await api(path, "POST", {
@@ -1786,7 +2005,7 @@ async function discussion(club, reading) {
       reply = undefined;
       await render();
     }, currentReply && line(node("span", {}, "Replying to " + currentReply.authorName), button("Cancel reply", () => { reply = undefined; return render(); })),
-    area("Message", "body", "", { maxlength: 3000 }),
+    area("Message", "body", "", { maxlength: 3000, "data-focus": "discussion-message" }),
     discussionTools && (currentReply?.isSpoiler ? quiet("This reply will be hidden as a spoiler.") :
       input("Mark as spoiler", "spoiler", { type: "checkbox" })),
     node("details", {}, node("summary", {}, "Add a short passage"), area("Passage", "passage", "", { maxlength: 600 }))));
@@ -1803,6 +2022,7 @@ async function notes(club, reading) {
   const edit = noteToEdit;
   const canWrite = !personal && isMember(club);
   return node("div", { class: "stack" },
+    personal && pageHeader("Your reading", "My notes"),
     canWrite && panel(title(edit ? "Edit note" : "New note"), form(edit ? "Save note" : "Add note", async (fields) => {
       await api(base + (edit ? "/" + edit.id : ""), edit ? "PATCH" : "POST", {
         body: fields.get("body"), visibility: fields.get("visibility"), checkpointID: fields.get("checkpoint") || null,
@@ -1815,7 +2035,7 @@ async function notes(club, reading) {
     choices("Checkpoint", "checkpoint", [["", "General"], ...reading.checkpoints.map(({ id, label }) => [id, label])], edit?.checkpointID ?? ""),
     edit && button("Cancel edit", () => { noteToEdit = undefined; return render(); }))),
     !personal && !canWrite && panel(title("Notes"), observerNote()),
-    panel(node("div", { class: "between" }, title(personal ? "My notes" : "Reading notes"),
+    panel(node("div", { class: "between" }, title(personal ? "All notes" : "Reading notes"),
       !personal && button(revealNotes ? "Hide spoilers" : "Reveal shared spoilers", () => {
         revealNotes = !revealNotes; notePage = undefined; return render();
       }, { "aria-pressed": revealNotes })),
@@ -1831,71 +2051,217 @@ async function notes(club, reading) {
             await api(base + "/" + note.id, "DELETE");
             await render();
           }, { class: "danger" })));
-    })) : quiet(personal ? "Your notes will appear here." : "No notes are visible for this reading."),
+    })) : personal ? emptyState("✎", "No notes yet", "Notes you write in a club’s Notes section gather here.") : quiet("No notes are visible for this reading."),
     line(notePage && button("Newest notes", () => { notePage = undefined; return render(); }),
       data.before && button("Older notes", () => { notePage = data.before; return render(); }))));
 }
 
+const providerNames = { grimmory: "Grimmory", audiobookshelf: "Audiobookshelf", opds: "OPDS catalog" };
+const formatLabels = { ebook: "Ebook", audiobook: "Audiobook" };
+
 async function catalog(club, hosting) {
+  const created = version;
   const base = clubPath(club.id) + "/catalog";
   const { sources } = await api(base);
+  if (version !== created) return panel(title("Library"));
   if (!sources.length) {
-    return panel(title("Library"), quiet(me.role === "admin" ?
-      "No libraries are configured on this instance. The operator adds them in the server configuration." :
-      "No libraries have been granted to your profile. An administrator grants hosts access to each library."));
+    const connect = me.role === "admin" && has("catalog-connections");
+    return panel(emptyState("📚", "No libraries to browse", me.role !== "admin" ?
+      "No libraries have been granted to your profile. An administrator grants hosts access to each library." :
+      connect ? "No libraries are connected yet. Connect Grimmory, Audiobookshelf or an OPDS catalog to pick books from it here." :
+        "No libraries are configured on this instance. The operator adds them in the server configuration."),
+    connect && line(button("Open Admin Libraries", () => go("Admin", () => { adminTab = "libraries"; }), { class: "primary" })));
   }
-  if (!sources.some(({ id }) => id === sourceID)) sourceID = sources[0].id;
-  const params = new URLSearchParams();
-  if (catalogQuery) params.set("q", catalogQuery);
-  if (catalogCursor) params.set("cursor", catalogCursor);
-  const source = sourceID;
-  const page = await api(base + "/" + source + (params.size ? "?" + params : ""));
+  if (!sources.some(({ id }) => id === sourceID)) {
+    resetCatalog();
+    sourceID = sources[0].id;
+  }
+  if (catalogPick && (catalogPick.clubID !== club.id || catalogPick.sourceID !== sourceID)) catalogPick = undefined;
   const member = isMember(club);
   const currentRead = club.reads.find(({ closedAt }) => closedAt == null);
+  const shareable = (book) => hosting && canShareCopies() ? book.shareableFormats ?? [] : [];
+  const formatsOf = (book) => [...new Set([book.format, ...(book.shareableFormats ?? [])])].filter((format) => formatLabels[format]);
   // The library decides the pages; the format choice only narrows the page it returned.
-  const matchesFormat = (book) => !catalogFormat || book.format === catalogFormat || book.shareableFormats?.includes(catalogFormat);
-  const shown = page.publications.filter(matchesFormat);
-  const formats = node("div", { class: "filters", role: "group", "aria-label": "Format" }, [["", "All formats"], ["ebook", "Ebooks"], ["audiobook", "Audiobooks"]].map(([value, text]) =>
-    button(text, () => { catalogFormat = value; return render(); }, { "aria-pressed": String(catalogFormat === value) })));
-  return panel(title("Library"),
-    quiet(me.role === "admin" ? "Administrators can browse every configured library." : "You can browse the libraries an administrator granted to your profile."),
-    line(sources.map((entry) => button(entry.name, () => {
-      sourceID = entry.id; catalogCursor = undefined; catalogFormat = ""; return render();
-    }, { "aria-pressed": entry.id === sourceID }))),
-    form("Search", (data) => {
-      catalogQuery = data.get("q").trim(); catalogCursor = undefined; return render();
-    }, input("Search titles and authors", "q", { value: catalogQuery, maxlength: 120, type: "search" })),
-    catalogQuery && line(node("span", { role: "status" }, "Results from this library for “" + catalogQuery + "”"),
-      button("Clear search", () => { catalogQuery = ""; catalogCursor = undefined; return render(); })),
-    page.navigation.length > 0 && line(page.navigation.map(({ title: text, cursor }) => button(text, () => { catalogCursor = cursor; return render(); }))),
-    page.publications.length > 0 && formats,
-    catalogFormat && page.publications.length > 0 && quiet("Showing " + shown.length + " of the " + page.publications.length + " titles on this page. Other pages may hold more."),
-    shown.length ? list(shown.map((book) => {
-      const formats = hosting && canShareCopies() ? book.shareableFormats ?? [] : [];
-      const hostActions = currentRead && formats.map((format) => button(
-        "Share " + formatName(format) + " for current reading", async () => {
+  const matchesFormat = (book) => !catalogFormat || formatsOf(book).includes(catalogFormat);
+  const fill = (element, ...children) => element.replaceChildren(...children.flat(Infinity).filter((child) => child != null && child !== false));
+  let page;
+  let request = 0;
+
+  const note = node("p", { class: "catalog-status", role: "status", tabindex: "-1" });
+  const main = node("div", { class: "catalog-main" });
+  const sheet = node("div", { class: "catalog-sheet" });
+  const dialog = node("dialog", { class: "catalog-dialog", "aria-labelledby": "catalog-book-title" }, sheet);
+  dialog.addEventListener("click", (event) => { if (event.target === dialog) dialog.close(); });
+  dialog.addEventListener("close", () => main.querySelector(".catalog-card[aria-current=\"true\"]")?.focus({ preventScroll: true }));
+
+  const art = (book, options) => {
+    const fallback = cover(book, options);
+    if (book.coverAvailable !== true) return fallback;
+    const image = node("img", { class: "catalog-art", alt: "", loading: "lazy", decoding: "async",
+      src: "/v1/" + base + "/" + encodeURIComponent(sourceID) + "/" + encodeURIComponent(book.id) + "/cover" });
+    image.addEventListener("error", () => image.replaceWith(fallback), { once: true });
+    return image;
+  };
+
+  const open = (cursor, trail) => {
+    catalogCursor = cursor;
+    catalogTrail = trail;
+    catalogPick = undefined;
+    return load();
+  };
+  const forward = (cursor) => open(cursor, [...catalogTrail, catalogCursor].slice(-50));
+  const pager = () => node("nav", { class: "line catalog-pager", "aria-label": "Library pages" },
+    catalogTrail.length > 0 && button("Previous page", () => open(catalogTrail.at(-1), catalogTrail.slice(0, -1))),
+    catalogCursor && button("Library home", () => open(undefined, [])),
+    page?.nextCursor && button("Next page", () => forward(page.nextCursor)));
+
+  function select(book) {
+    catalogPick = { clubID: club.id, sourceID, book };
+    for (const card of main.querySelectorAll(".catalog-card")) {
+      if (card.dataset.book === book.id) card.setAttribute("aria-current", "true");
+      else card.removeAttribute("aria-current");
+    }
+    const formats = formatsOf(book);
+    const copies = currentRead ? shareable(book) : [];
+    fill(sheet,
+      button("×", () => dialog.close(), { class: "catalog-close", "aria-label": "Close" }),
+      node("div", { class: "catalog-book" }, art(book, { large: true }), node("div", {},
+        node("h3", { id: "catalog-book-title" }, book.title),
+        book.author && node("p", {}, book.author),
+        book.series && quiet("Series: " + book.series),
+        formats.length > 0 && node("p", {}, formats.map((format) => badge(formatLabels[format]))),
+        quiet(sources.find(({ id }) => id === sourceID).name))),
+      node("div", { class: "catalog-actions" },
+        button("Choose for next read", () => {
+          const prefix = "start-read:" + club.id + ":";
+          const typed = drafts.get(prefix + "manual")?.checkpoints;
+          if (typed && !drafts.has(prefix + book.id)) drafts.set(prefix + book.id, { checkpoints: typed });
+          startDraft = { ...book, sourceID, shareableFormats: shareable(book) };
+          section = "Start reading";
+          dialog.close();
+          return render();
+        }, { class: "primary" }),
+        member && button("Nominate for a vote", async () => {
+          try {
+            await api(clubPath(club.id) + "/nominations", "POST", { name: book.title, author: book.author });
+          } finally {
+            dialog.close();
+          }
+          toast("Nomination added.");
+        }),
+        copies.map((format) => button("Share " + formatName(format) + " for current read", async () => {
           if (!confirm("Share the " + formatName(format) + " “" + book.title + "” with members reading “" + currentRead.title + "”?")) return;
-          await hostCopy(club, currentRead.id, source, book, format);
+          try {
+            await hostCopy(club, currentRead.id, sourceID, book.id, format);
+          } finally {
+            dialog.close();
+          }
+          catalogPick = undefined;
           readID = currentRead.id;
           section = "Reading";
           resetRead();
           await render();
-        }, { "aria-label": "Share " + book.title + " as an " + formatName(format) + " for the current reading" }));
-      return node("div", { class: "between" },
-        node("div", {}, node("strong", {}, book.title),
-          quiet([book.author, book.series, book.format === "unknown" ? null : book.format].filter(Boolean).join(" · "))),
-        line(member && button("Nominate " + book.title, async () => {
-          await api(clubPath(club.id) + "/nominations", "POST", { name: book.title, author: book.author });
-          toast("Nomination added.");
-        }), button("Read " + book.title + " next", () => {
-          startDraft = { ...book, sourceID: source, shareableFormats: formats };
-          section = "Start reading";
-          return render();
-        }), hostActions));
-    })) :
-      !page.navigation.length && quiet(page.publications.length ? "Nothing on this page is in that format." : catalogQuery ? "This library returned no matches." : "No books on this page."),
-    line(catalogCursor && button("Library home", () => { catalogCursor = undefined; return render(); }),
-      page.nextCursor && button("Next page", () => { catalogCursor = page.nextCursor; return render(); })));
+        }))));
+    dialog.showModal();
+  }
+
+  function paintGrid() {
+    const total = page.publications.length;
+    const shown = page.publications.filter(matchesFormat);
+    const about = catalogQuery ? " for “" + catalogQuery + "”" : "";
+    note.classList.remove("notice");
+    note.textContent = !total ? (page.navigation.length ? "Choose a section." : catalogQuery ? "No matches" + about + "." : "No books here.") :
+      catalogFormat ? shown.length + " of " + count(total, "title") + " on this page" + about :
+        count(total, "title") + about + (catalogCursor || page.nextCursor ? " on this page" : "");
+    fill(main,
+      page.navigation.length > 0 && node("nav", { class: "filters", "aria-label": "Library sections" },
+        page.navigation.map(({ title: text, cursor }) => button(text, () => forward(cursor)))),
+      shown.length > 0 && node("ul", { class: "catalog-grid" }, shown.map((book) => node("li", {}, button([art(book),
+        node("span", { class: "catalog-card-title" }, book.title),
+        book.author && node("span", { class: "catalog-card-author" }, book.author),
+        formatsOf(book).length > 0 && node("span", { class: "catalog-card-format" }, formatsOf(book).map((format) => formatLabels[format]).join(" · "))],
+      () => select(book), { class: "catalog-card", "data-book": book.id, "aria-haspopup": "dialog", "aria-current": catalogPick?.book.id === book.id && "true" })))),
+      pager());
+  }
+
+  async function load() {
+    if (version !== created) return render();
+    const token = ++request;
+    const within = main.contains(pendingFocus?.source ?? document.activeElement);
+    page = undefined;
+    main.ariaBusy = "true";
+    note.classList.remove("notice");
+    note.textContent = "Loading books…";
+    fill(main);
+    const params = new URLSearchParams();
+    if (catalogQuery) params.set("q", catalogQuery);
+    if (catalogCursor) params.set("cursor", catalogCursor);
+    let result;
+    let failure;
+    try {
+      result = await api(base + "/" + sourceID + (params.size ? "?" + params : ""));
+    } catch (error) {
+      if (error.status === 401) throw error;
+      failure = error;
+    }
+    if (token !== request) return;
+    main.ariaBusy = "false";
+    if (version !== created) {
+      note.textContent = "This page changed while the library was loading.";
+      fill(main, line(button("Reload library", () => render())));
+      return;
+    }
+    if (failure) {
+      note.classList.add("notice");
+      note.textContent = failure.message + (catalogCursor ? " Try again, or go back to the library home." : " Try again, search, or choose another library.");
+      fill(main, line(button("Try again", () => load())), pager());
+    } else {
+      page = result;
+      const kept = catalogPick && page.publications.find(({ id }) => id === catalogPick.book.id);
+      catalogPick = kept && matchesFormat(kept) ? { ...catalogPick, book: kept } : undefined;
+      paintGrid();
+    }
+    const target = (catalogRefocus && main.querySelector(".catalog-card[aria-current=\"true\"]")) || (within && note);
+    catalogRefocus = false;
+    if (target) target.focus();
+  }
+
+  const picker = choices("Library", "source", sources.map(({ id, name, type }) => [id, providerNames[type] ? name + " · " + providerNames[type] : name]), sourceID);
+  const search = form("Search", (data) => {
+    catalogQuery = data.get("q").trim();
+    clear.hidden = !catalogQuery;
+    return open(undefined, []);
+  }, input("Search titles and authors", "q", { value: catalogQuery, maxlength: 120, type: "search", placeholder: "Search titles and authors" }));
+  const clear = button("Clear", () => {
+    catalogQuery = "";
+    search.elements.q.value = "";
+    clear.hidden = true;
+    search.elements.q.focus();
+    return open(undefined, []);
+  }, { hidden: !catalogQuery, "aria-label": "Clear search" });
+  search.append(clear);
+  const paintChips = () => { for (const chip of chips.children) chip.setAttribute("aria-pressed", String(chip.value === catalogFormat)); };
+  const chips = node("div", { class: "catalog-tabs", role: "group", "aria-label": "Format, on this page" },
+    [["", "All"], ["ebook", "Ebooks"], ["audiobook", "Audiobooks"]].map(([value, text]) => button(text, () => {
+      catalogFormat = value;
+      paintChips();
+      if (catalogPick && !matchesFormat(catalogPick.book)) catalogPick = undefined;
+      if (page) paintGrid();
+    }, { value })));
+  paintChips();
+  picker.addEventListener("change", (event) => perform(null, () => {
+    sourceID = event.target.value;
+    catalogQuery = "";
+    catalogFormat = "";
+    search.elements.q.value = "";
+    clear.hidden = true;
+    paintChips();
+    return open(undefined, []);
+  }));
+  perform(null, load);
+  return node("section", { class: "panel catalog", "aria-label": "Club library" },
+    node("div", { class: "catalog-bar" }, sources.length > 1 ? picker : node("strong", { class: "catalog-source" }, sources[0].name), search),
+    node("div", { class: "catalog-meta" }, chips, note), main, dialog);
 }
 
 function invitePanel(club) {
@@ -1921,7 +2287,7 @@ function membersScreen(club) {
   const member = isMember(club);
   const owner = club.members.find(({ id }) => id === club.ownerID);
   const eligible = club.members.filter(({ id, role, disabled }) => id !== club.ownerID && !disabled && (role === "host" || role === "admin"));
-  const roster = panel(title("Members"),
+  const roster = panel(title(count(club.members.length, "member")),
     quiet("Club host is a role within this club. Host and Administrator badges describe the account's level on this instance."),
     list(club.members.map((entry) => node("div", { class: "between" },
       node("div", {}, node("strong", {}, entry.name + (entry.id === me.id ? " (you)" : "")),
@@ -2119,13 +2485,13 @@ async function settingsScreen() {
   const tabs = [has("social-profiles") && ["profile", "Profile"], has("social-profiles") && ["privacy", "Privacy"], has("notifications") && ["notifications", "Notifications"], ["account", "Account"]].filter(Boolean);
   if (!tabs.some(([key]) => key === settingsTab)) settingsTab = tabs[0][0];
   if (settingsTab === "profile") await loadProfile();
-  const nav = node("nav", { class: "filters", "aria-label": "Settings sections" }, tabs.map(([key, text]) =>
+  const nav = node("nav", { class: "subnav", "aria-label": "Settings sections" }, tabs.map(([key, text]) =>
     button(text, () => { settingsTab = key; return render(); }, { "aria-current": settingsTab === key ? "page" : undefined })));
   const body = settingsTab === "profile" ? profileSettings() : settingsTab === "privacy" ? await privacySettings() :
     settingsTab === "notifications" ? await notificationSettings() : accountSettings();
   return node("div", { class: "stack" },
-    node("header", {}, node("span", { class: "eyebrow" }, "Settings"), node("h1", {}, me.name),
-      quiet([me.username && "Username: " + me.username, roleName(me.role), canShareCopies() && "Shares copies"].filter(Boolean).join(" · "))),
+    pageHeader("Your account", "Settings",
+      quiet([me.name, me.username && "@" + me.username, roleName(me.role), canShareCopies() && "Shares copies"].filter(Boolean).join(" · "))),
     nav, body);
 }
 
@@ -2197,7 +2563,7 @@ function accountRow(account, catalogs) {
   });
   const granted = catalogs.filter(({ grantedTo }) => grantedTo.includes(account.id)).length;
   const libraries = account.role === "admin" ? "Browses every library" : account.role === "host" ?
-    (catalogs.length ? granted + " of " + catalogs.length + (catalogs.length === 1 ? " library" : " libraries") : "No libraries configured") : "No library access";
+    (catalogs.length ? granted + " of " + catalogs.length + (catalogs.length === 1 ? " library" : " libraries") : "No libraries connected") : "No library access";
   return node("div", { class: "between" },
     node("div", {}, node("strong", {}, account.name + (self ? " (you)" : "")),
       node("div", {}, badge(roleName(account.role)), account.canHost && badge("Shares copies"), account.disabledAt && badge("Disabled"),
@@ -2213,10 +2579,10 @@ function accountRow(account, catalogs) {
       }, { "aria-label": (account.disabledAt ? "Enable" : "Disable") + " the account " + account.name })));
 }
 
-function grantsPanel(data) {
+function grantsPanel(data, openLibraries) {
   const hosts = data.accounts.filter(({ role }) => role === "host");
   return panel(title("Library browsing grants"),
-    quiet("Libraries are connected in the server configuration by the operator; addresses and credentials never appear here. Grant a host permission to browse a library's titles. Sharing a copy into a club also needs the separate “Shares copies” permission. Administrators browse every library, and members never see libraries."),
+    quiet((openLibraries ? "Libraries are connected on the Libraries tab." : "Libraries are connected in the server configuration by the operator.") + " Grant a host permission to browse a library's titles. Sharing a copy into a club also needs the separate “Shares copies” permission. Administrators browse every library, and members never see libraries."),
     data.catalogs.length ? list(data.catalogs.map((catalog) => node("div", {},
       node("strong", {}, catalog.name), quiet(catalog.type + " · " + catalog.grantedTo.length + (catalog.grantedTo.length === 1 ? " host granted" : " hosts granted")),
       hosts.length ? node("div", { class: "checks" }, hosts.map((host) => {
@@ -2232,23 +2598,39 @@ function grantsPanel(data) {
         }));
         return field;
       })) : quiet("Make an account a host before granting it library access.")))) :
-      quiet("No libraries are configured on this instance."));
+      openLibraries ? [quiet("No libraries are connected yet."), line(button("Connect a library", openLibraries))] :
+        quiet("No libraries are configured on this instance."));
 }
 
 async function adminScreen() {
   const diagnostics = has("instance-diagnostics") ? await setup.load() : null;
-  const tabs = [["overview", "Accounts and access"], diagnostics && ["setup", "Setup guide"], diagnostics && ["health", "Health and maintenance"]].filter(Boolean);
+  const libraries = has("catalog-connections");
+  const tabs = [["overview", "Accounts and access"], libraries && ["libraries", "Libraries"], diagnostics && ["setup", "Setup guide"],
+    diagnostics && ["health", "Health and maintenance"]].filter(Boolean);
   adminTab ??= diagnostics && diagnostics.setup.completedAt == null ? "setup" : "overview";
   if (!tabs.some(([key]) => key === adminTab)) adminTab = "overview";
-  const openTab = (key) => () => { adminTab = key; lastInvitation = undefined; return render(); };
-  const header = node("header", {}, node("span", { class: "eyebrow" }, "Instance administration"),
-    node("h1", {}, adminTab === "setup" ? "Set up this instance" : adminTab === "health" ? "Health and maintenance" : "Accounts, clubs and libraries"));
-  const nav = tabs.length > 1 && node("nav", { class: "filters", "aria-label": "Administration sections" }, tabs.map(([key, text]) =>
+  const openTab = (key, headingID) => async () => {
+    adminTab = key;
+    lastInvitation = undefined;
+    await render();
+    if (!headingID) return;
+    const heading = document.getElementById(headingID);
+    heading?.focus({ preventScroll: true });
+    heading?.scrollIntoView({ block: "start" });
+  };
+  const header = pageHeader("Administration", adminTab === "setup" ? "Set up this instance" : adminTab === "health" ? "Health and maintenance" :
+    adminTab === "libraries" ? "Libraries" : "Accounts and access");
+  const nav = tabs.length > 1 && node("nav", { class: "subnav", "aria-label": "Administration sections" }, tabs.map(([key, text]) =>
     button(text, openTab(key), { "aria-current": adminTab === key ? "page" : undefined })));
   if (adminTab === "setup") {
-    return node("div", { class: "stack" }, header, nav, setup.guide(diagnostics, { overview: openTab("overview"), startClub: () => go("Manage clubs", () => setup.beginFirstClub()) }));
+    return node("div", { class: "stack" }, header, nav, setup.guide(diagnostics, {
+      accounts: openTab("overview", "admin-accounts"), invitations: openTab("overview", "admin-invitations"),
+      grants: openTab("overview", "admin-grants"), libraries: libraries && openTab("libraries"),
+      startClub: () => go("Manage clubs", () => setup.beginFirstClub()),
+    }));
   }
   if (adminTab === "health") return node("div", { class: "stack" }, header, nav, setup.health(diagnostics), setup.maintenance(diagnostics));
+  if (adminTab === "libraries") return node("div", { class: "stack" }, header, nav, await connections.screen());
   const data = await api("admin");
   const registration = panel(title("Who can create a profile"),
     quiet("Invitation-only is the default. Open lets anyone who reaches this address create a profile. Closed stops new profiles entirely. New profiles are always members."),
@@ -2263,17 +2645,17 @@ async function adminScreen() {
     quiet("A sign-up invitation lets someone create a profile on this instance. Club hosts invite members to their clubs separately and cannot create sign-up invitations."),
     form("Create invitation", async (fields) => {
       const clubCode = welcomes ? onboarding.clubCodeFrom(fields.get("club")) : null;
-      const created = await api("admin/invitations", "POST", { expiresInDays: Number(fields.get("days")), maxUses: Number(fields.get("uses")), ...(clubCode ? { clubCode } : {}) });
+      const created = await api("admin/invitations", "POST", { expiresInDays: Number(fields.get("days")), maxUses: onboarding.maxUses(fields), ...(clubCode ? { clubCode } : {}) });
       lastInvitation = { ...created, clubCode };
       await render();
     }, input("Days until it expires", "days", { type: "number", min: 1, max: 30, value: 7, required: true }),
-    input("How many people can use it", "uses", { type: "number", min: 1, max: 100, value: 1, required: true }),
+    onboarding.usesFields(),
     welcomes && input("Welcome them into a club: paste its invitation link or code (optional)", "club", { autocomplete: "off", maxlength: 300 }),
     welcomes && quiet("With a club invitation, the new member signs up and joins that club in one step. Generate the club invitation from the club’s Members tab; it is not replaced here.")),
     lastInvitation && node("div", { class: "stack" }, onboarding.welcomeLinks(lastInvitation, lastInvitation.clubCode)),
     data.invitations.length ? list(data.invitations.map((entry) => node("div", { class: "between" },
       node("div", {}, node("strong", {}, "Invitation from " + day(entry.createdAt)),
-        quiet(["Expires " + day(entry.expiresAt), entry.used + " of " + entry.maxUses + " used", entry.clubName && "joins " + entry.clubName].filter(Boolean).join(" · "))),
+        quiet(["Expires " + day(entry.expiresAt), entry.maxUses == null ? entry.used + " used · Unlimited uses" : entry.used + " of " + entry.maxUses + " used", entry.clubName && "joins " + entry.clubName].filter(Boolean).join(" · "))),
       button("Revoke", async () => {
         await api("admin/invitations/" + entry.id, "DELETE");
         if (lastInvitation?.id === entry.id) lastInvitation = undefined;
@@ -2304,10 +2686,19 @@ async function adminScreen() {
         }, choices("New host for " + club.name, "account", candidates.map(({ id, name, role }) => [id, name + " · " + roleName(role)]), candidates[0].id))) :
         quiet("No other enabled host or administrator can take this club."));
     })) : quiet("No clubs have been created yet."));
+  const reports = has("social-feed") && await socialReportsPanel(() => true, "Reported community posts");
+  const parts = [[accounts, "Accounts", "admin-accounts"], [clubsPanelView, "All clubs"],
+    [grantsPanel(data, libraries && openTab("libraries")), "Library grants", "admin-grants"],
+    [registration, "Registration"], [invitations, "Sign-up invitations", "admin-invitations"], [reports, "Reported posts"]].filter(([part]) => part);
+  const contents = node("nav", { class: "jump", "aria-label": "On this page" }, node("ul", {}, parts.map(([part, text, id]) => {
+    const heading = part.querySelector("h2");
+    if (id) heading.id = id;
+    heading.tabIndex = -1;
+    return node("li", {}, button(text, () => { heading.scrollIntoView({ block: "start" }); heading.focus({ preventScroll: true }); }, { class: "link" }));
+  })));
   return node("div", { class: "stack" }, header, nav,
     diagnostics && setup.reminder(diagnostics, openTab("setup")),
-    accounts, clubsPanelView, grantsPanel(data), registration, invitations,
-    has("social-feed") && await socialReportsPanel(() => true, "Reported community posts"));
+    contents, parts.map(([part]) => part));
 }
 
 async function clubScreen() {
@@ -2328,9 +2719,12 @@ async function clubScreen() {
   const hosting = discovery.features.includes("hosted-copies");
   const nav = [has("club-home") && "Club home", "Reading", has("reading-moments") && "Moments", "Discussion", has("reading-sessions") && "Sessions",
     "Notes", manager && has("plan-templates") && "Plans", manager && "Library", "Next book", "History", "Members", manager && "Reports"].filter(Boolean);
+  if (observed?.id === club.id && observed.name !== club.name) observed = { id: club.id, name: club.name };
+  const guide = manager && ["Club home", "Reading"].includes(section) ? await clubGuide(club, reading) : null;
   let content;
   switch (section) {
-    case "Club home": content = has("club-home") ? await clubHome(club) : null; break;
+    // The club home's banner names the club, so its section links follow the banner.
+    case "Club home": content = has("club-home") ? await clubHome(club, [clubNav(nav), roomBar(club), guide]) : null; break;
     case "Reading": content = await readingScreen(club, reading, hosting); break;
     case "Moments": content = has("reading-moments") ? await moments(club, reading) : null; break;
     case "Discussion": content = await discussion(club, reading); break;
@@ -2350,10 +2744,13 @@ async function clubScreen() {
     section = "Reading";
     content = await readingScreen(club, reading, hosting);
   }
-  const standing = manager && club.ownerID === me.id ? "You host this club" : manager ? "Administrator view" : member ? "Member" : null;
-  const plainHeader = node("header", {}, node("span", { class: "eyebrow" }, "Private book club"), node("h1", {}, club.name), standing && quiet(standing));
-  const guide = manager && ["Club home", "Reading"].includes(section) ? await clubGuide(club, reading) : null;
-  return node("div", { class: "stack" }, section === "Club home" ? null : plainHeader, clubNav(nav), roomBar(club), guide, content);
+  if (section === "Club home") return content;
+  const standing = manager && club.ownerID === me.id ? "You host this club" : manager ? "Administrator view" : null;
+  const header = node("header", { class: "club-header" },
+    node("p", { class: "club-context" }, node("span", { class: "club-mark tone-" + toneOf(club.id), "aria-hidden": "true" }),
+      node("strong", {}, club.name), standing && node("span", {}, standing)),
+    node("h1", {}, clubSectionTitle()));
+  return node("div", { class: "stack" }, header, clubNav(nav), roomBar(club), section === "Reading" && guide, content);
 }
 
 async function clubGuide(club, reading) {
@@ -2376,8 +2773,11 @@ async function readingScreen(club, reading, hosting) {
   return node("div", { class: "stack" }, panels, extras);
 }
 
-const clubSectionLabels = { "Club home": "Home" };
-const primaryClubSections = ["Club home", "Reading", "Moments", "Discussion", "Sessions"];
+const clubSectionLabels = { "Club home": "Home", "Start reading": "Start a reading" };
+// Library is offered only to hosts and administrators, so listing it here leaves members' links unchanged.
+const primaryClubSections = ["Club home", "Reading", "Moments", "Discussion", "Sessions", "Library"];
+const clubSectionTitle = () => section === "Sessions" && eventID ? "Session" : section === "History" && scrapbookReadID ? "Scrapbook" :
+  clubSectionLabels[section] ?? section;
 
 function clubNav(sections) {
   const open = (tab) => {
@@ -2388,13 +2788,18 @@ function clubNav(sections) {
     return render();
   };
   const tab = (name) => button(clubSectionLabels[name] ?? name, () => open(name), { "aria-current": section === name ? "page" : undefined });
+  // The redrawn menu starts closed, so a choice made in it leaves focus on its summary, which then names the section.
+  const moreTab = (name) => button(clubSectionLabels[name] ?? name, async () => {
+    await open(name);
+    app.querySelector(".club-nav .more-menu > summary")?.focus({ preventScroll: true });
+  }, { "aria-current": section === name ? "page" : undefined });
   const primary = sections.filter((name) => primaryClubSections.includes(name));
   const more = sections.filter((name) => !primaryClubSections.includes(name));
   const inMore = more.includes(section);
   return node("nav", { class: "club-nav", "aria-label": "Club sections" }, primary.map(tab),
-    node("details", { class: "more-menu" },
+    more.length > 0 && node("details", { class: "more-menu" },
       node("summary", { class: inMore ? "current" : undefined }, inMore ? section : "More", node("span", { class: "sr-only" }, inMore ? ", current section. More sections" : " sections")),
-      node("div", { class: "menu" }, more.map(tab))));
+      node("div", { class: "menu" }, more.map(moreTab))));
 }
 
 function communityForm(club, home) {
@@ -2424,34 +2829,53 @@ function sessionRow(event, options = {}) {
     line(button(options.openLabel ?? "Open session", () => { eventID = event.id; section = "Sessions"; return render(); }, { "aria-label": "Open the session " + event.title })));
 }
 
-async function clubHome(club) {
+async function clubHome(club, lead) {
   const home = await api(clubPath(club.id) + "/community");
   const manager = home.canManage;
+  const member = isMember(club);
   const current = club.reads.find(({ closedAt }) => closedAt == null);
+  let reading = null;
+  if (current) {
+    try {
+      reading = await api(readPath(club, current.id));
+    } catch (error) {
+      // The home page still shows the book without the member's next checkpoint.
+      if (error.status === 401) throw error;
+    }
+  }
   const members = club.members.filter(({ disabled }) => !disabled);
   const banner = node("section", { class: "banner tone-" + (bannerPalettes.includes(home.banner.palette) ? home.banner.palette : "ember") },
     node("div", { class: "banner-inner" }, node("span", { class: "glyph", "aria-hidden": "true" }, glyphs[home.banner.icon] ?? glyphs.book),
       node("div", {}, node("span", { class: "eyebrow" }, "Private book club"), node("h1", {}, club.name),
         home.description ? node("p", { class: "pre" }, home.description) : manager && quiet("Add a description so members know what this club is about."),
-        node("div", { class: "between" }, node("div", { class: "avatars" }, members.slice(0, 6).map((entry) => node("span", { class: "avatar small tone-" + palettes[[...entry.id].reduce((total, character) => total + character.charCodeAt(0), 0) % palettes.length], "aria-hidden": "true" }, initials(entry.name))),
+        node("div", { class: "between" }, node("div", { class: "avatars" }, members.slice(0, 6).map((entry) => memberAvatar(entry.id, entry.name)),
           node("span", { class: "more" }, count(members.length, "member"))),
         manager && button(editingHome ? "Close editor" : "Edit club home", () => { editingHome = !editingHome; return render(); })))));
   const editor = editingHome && manager && panel(title("Club home"), communityForm(club, home));
   const welcome = (home.welcome || home.rules) && panel(home.welcome && [title("Welcome"), node("p", { class: "pre" }, home.welcome)],
     home.rules && node("details", { open: !home.welcome || undefined }, node("summary", {}, "Club rules"), node("p", { class: "pre" }, home.rules)));
-  const reading = panel(title(current ? "Now reading" : "Between books"), current ? node("div", { class: "book" }, cover(current, { large: true, open: () => { readID = current.id; section = "Reading"; resetRead(); return render(); } }),
-    node("div", {}, node("strong", {}, current.title), quiet([current.author, current.series].filter(Boolean).join(" · ")),
-      line(button("Reading plan", () => { readID = current.id; section = "Reading"; resetRead(); return render(); }),
+  const openReading = () => { readID = current.id; section = "Reading"; resetRead(); return render(); };
+  // A club copy that opens in the browser becomes the first thing to do; otherwise the reading plan is.
+  const copy = member && reading?.hostedCopy;
+  const readLinks = Array.isArray(copy?.files) && copy.files.length > 0 ? readerLinks(club, current, copy) : null;
+  const canRead = readLinks?.classList.contains("line");
+  const now = current ? node("section", { class: "panel feature" }, node("div", { class: "book" }, cover(current, { large: true, open: openReading }),
+    node("div", {}, node("span", { class: "eyebrow" }, "Now reading"), title(current.title), quiet([current.author, current.series].filter(Boolean).join(" · ")),
+      reading && nextStep(reading, member),
+      canRead && readLinks,
+      line(button("Reading plan", openReading, { class: canRead ? undefined : "primary" }),
         has("reading-moments") && button("Moments", () => { readID = current.id; section = "Moments"; resetRead(); return render(); }),
-        button("Discussion", () => { readID = current.id; return openThread("general"); })))) :
-    [quiet(manager ? "Start the next reading from the Reading tab or a closed vote." : "The host hasn’t chosen the next book yet."),
-      button("Next book", () => go("Next book"))]);
+        button("Discussion", () => { readID = current.id; return openThread("general"); }))))) :
+    panel(title("Between books"), quiet(manager ? "Start the next reading yourself, or from a closed vote or the planned list under Next book." : "The host hasn’t chosen the next book yet."),
+      line(manager && button("Start a reading", () => { section = "Start reading"; return render(); }, { class: "primary" }),
+        button("Next book", () => go("Next book"))));
   const upcoming = has("reading-sessions") && panel(node("div", { class: "between" }, title("Upcoming sessions"), button("All sessions", () => { eventID = undefined; section = "Sessions"; return render(); })),
     home.upcomingSessions.length ? list(home.upcomingSessions.map((event) => sessionRow(event))) : quiet(manager ? "Schedule a reading session from the Sessions tab." : "No sessions are scheduled."));
   const shelf = panel(title("Past reads"), home.previousReads.length ? node("div", { class: "shelf" }, home.previousReads.map((read) =>
     cover(read, { open: () => { if (has("club-scrapbook")) { scrapbookReadID = read.id; section = "History"; } else { readID = read.id; section = "Reading"; resetRead(); } return render(); } }))) :
     quiet("Finished books line up here."));
-  return node("div", { class: "stack" }, banner, editor, welcome, node("div", { class: "pair" }, reading, upcoming), shelf);
+  const beside = [upcoming, welcome].filter(Boolean);
+  return node("div", { class: "stack" }, banner, lead, editor, now, beside.length === 2 ? node("div", { class: "pair" }, beside) : beside, shelf);
 }
 
 async function readBookPanel(club, reading) {
@@ -2841,7 +3265,7 @@ async function sessions(club) {
     member && event.status !== "ended" && rsvpButtons(base + "/" + event.id, event.myRSVP, true))));
   const [openPolls, askForm, earlierPolls] = has("meeting-polls") ? await planning.meetingPolls(club, manager, member) : [];
   return node("div", { class: "stack" },
-    panel(node("div", { class: "toolbar" }, title("Reading sessions"), line(
+    panel(node("div", { class: "toolbar" }, title("Upcoming sessions"), line(
       button(showPastEvents ? "Hide past sessions" : "Past sessions", () => { showPastEvents = !showPastEvents; return render(); }, { "aria-pressed": String(showPastEvents) }),
       upcoming.length > 0 && node("a", { class: "copy-download", href: "/v1/" + base + "/calendar.ics", download: club.name + " sessions.ics" }, "Add all to calendar"))),
     quiet("Sessions are times the club agrees to read or talk together. Joining a live session shows the others you are here; nothing is tracked from your reading."),
@@ -3084,7 +3508,7 @@ async function scrapbook(club) {
     days.at(-1).moments.push(moment);
   }
   return node("div", { class: "stack scrapbook" },
-    node("header", { class: "book" }, cover(read, { large: true }), node("div", {}, node("span", { class: "eyebrow" }, "Scrapbook"), node("h1", {}, read.title),
+    node("header", { class: "book scrapbook-cover" }, cover(read, { large: true }), node("div", {}, node("span", { class: "eyebrow" }, "Finished reading"), node("h2", {}, read.title),
       quiet([read.author, read.series, "finished " + day(read.closedAt)].filter(Boolean).join(" · ")),
       quiet([count(data.memberCount, "member"), data.completionCount != null && data.completionCount + " finished the final checkpoint", data.poll?.winner && "Chosen by vote: " + count(data.poll.votes, "vote")].filter(Boolean).join(" · ")),
       line(button("Back to history", () => { scrapbookReadID = undefined; return render(); }),
@@ -3125,44 +3549,146 @@ async function scrapbook(club) {
 
 function accountControls() {
   const unreadDot = node("span", { "data-unread": true });
-  const notifications = has("notifications") && button(["Notifications", unreadDot], () => go("Notifications", () => { notificationsPage = undefined; }),
-    { "aria-current": section === "Notifications" ? "page" : undefined });
+  const notifications = has("notifications") && button([node("span", { class: "inbox-label" }, "Notifications"), unreadDot], () => go("Notifications", () => { notificationsPage = undefined; }),
+    { class: "inbox", "aria-current": section === "Notifications" ? "page" : undefined });
   if (notifications) paintUnread(unreadDot);
-  const identity = myProfile ? button([avatar(myProfile, "small"), node("span", {}, me.name)], () => openProfile(me.id), { class: "identity", "aria-label": "Your profile, " + me.name }) :
-    node("span", {}, me.name);
-  return line(identity, node("span", { class: "badge" }, roleName(me.role)), notifications,
-    button("Settings", () => go("Settings"), { "aria-current": section === "Settings" ? "page" : undefined }),
-    me.role === "admin" && button("Admin", () => go("Admin"), { "aria-current": section === "Admin" ? "page" : undefined }),
-    button("Sign out", async () => {
-      await stopPresence();
-      await api("me/session", "DELETE");
-      signedOut();
-      await render();
-    }));
+  const ownProfile = section === "Profile" && profileID === me.id;
+  const here = (current) => ({ "aria-current": current ? "page" : undefined });
+  // The redrawn menu starts closed, so after a choice focus moves to the heading of the page it opened.
+  const choose = (action) => async () => { await action(); focusContent({ preventScroll: true }); };
+  const menu = node("details", { class: "more-menu account-menu" },
+    node("summary", { class: ownProfile || ["Settings", "Admin"].includes(section) ? "current" : undefined, "aria-label": "Your account, " + me.name },
+      myProfile ? avatar(myProfile, "small") : null, node("span", { class: "account-name" }, me.name)),
+    node("div", { class: "menu" },
+      node("p", { class: "menu-note" }, node("strong", {}, me.name), node("span", {}, [me.username && "@" + me.username, roleName(me.role)].filter(Boolean).join(" · "))),
+      myProfile && button("Your profile", choose(() => openProfile(me.id)), here(ownProfile)),
+      button("Settings", choose(() => go("Settings")), here(section === "Settings")),
+      me.role === "admin" && button("Admin", choose(() => go("Admin")), here(section === "Admin")),
+      button("Sign out", async () => {
+        await stopPresence();
+        await api("me/session", "DELETE");
+        signedOut();
+        // Choosing to sign out leaves no page address behind for whoever signs in next.
+        history.replaceState(null, "", "/");
+        await render();
+        focusContent({ preventScroll: true });
+      }, { class: "sign-out" })));
+  return line(notifications, menu);
 }
 
-// Links from the reader page: #club=<id>&read=<id>[&section=<name>][&thread=<checkpoint id or "general">].
-const linkSections = { home: "Club home", reading: "Reading", moments: "Moments", discussion: "Discussion", notes: "Notes", sessions: "Sessions" };
+// Every signed-in page has an address, so reloading, bookmarking and the browser's back and forward buttons work.
+// Pages outside a club use #view=<page>. Club sections keep the reader page's form:
+// #club=<id>[&section=<name>][&read=<id>][&thread=<checkpoint id or "general">][&post=<id>], plus &event=<id> or &scrapbook=<read id>.
+// Only identifiers are written; search text, drafts, spoiler choices, loaded pages and post contents stay in memory.
+const viewSlugs = { Home: "home", Books: "books", Book: "book", People: "people", Profile: "profile", Notifications: "notifications",
+  "Manage clubs": "clubs", "My notes": "notes", Journal: "journal", "Club Feed": "club-feed", Settings: "settings", Admin: "admin" };
+const sectionSlugs = { "Club home": "home", Reading: "reading", Moments: "moments", Discussion: "discussion", Sessions: "sessions", Notes: "notes",
+  Plans: "plans", Library: "library", "Next book": "next-book", History: "history", Members: "members", Reports: "reports", "Start reading": "start" };
+const readSections = ["Reading", "Moments", "Discussion", "Notes", "Plans"];
+const slugTo = (slugs, value) => Object.keys(slugs).find((key) => slugs[key] === value?.toLowerCase());
 
-function applyLocation() {
-  const club = hashParam("club");
-  if (!me || !club) return false;
-  const read = hashParam("read");
-  const linkedThread = hashParam("thread");
-  const named = linkSections[hashParam("section").toLowerCase()];
-  history.replaceState(null, "", "/");
+function routeParams() {
+  const params = new URLSearchParams();
+  if (standaloneSections.includes(section) || !clubID) {
+    const view = standaloneSections.includes(section) ? section : "Manage clubs";
+    params.set("view", viewSlugs[view]);
+    if (view === "Book" && bookID) params.set("book", bookID);
+    if (view === "Profile" && profileID) params.set("profile", profileID);
+    if (view === "Settings") params.set("tab", settingsTab);
+    if (view === "Admin" && adminTab) params.set("tab", adminTab);
+    return params;
+  }
+  params.set("club", clubID);
+  params.set("section", sectionSlugs[section] ?? "reading");
+  if (readID && readSections.includes(section)) params.set("read", readID);
+  if (section === "Discussion" && thread !== "general") params.set("thread", thread);
+  if (section === "Discussion" && feedDiscussion?.postID) params.set("post", feedDiscussion.postID);
+  if (section === "Sessions" && eventID) params.set("event", eventID);
+  if (section === "History" && scrapbookReadID) params.set("scrapbook", scrapbookReadID);
+  return params;
+}
+
+// A new page adds a history entry; a render that leaves the page where it was changes nothing.
+// Pages reached through the address itself (loading, back, forward) replace their entry instead.
+function syncRoute() {
+  if (!me || hashParam("join") || hashParam("invite")) return;
+  const next = routeParams().toString();
+  const mode = routeMode;
+  routeMode = "push";
+  const shown = location.hash.slice(1);
+  if (new URLSearchParams(shown).toString() === next) return;
+  if (mode === "replace" || !shown) {
+    history.replaceState(null, "", "#" + next);
+    return;
+  }
+  history.pushState(null, "", "#" + next);
+  if (app.getBoundingClientRect().top < 0) window.scrollTo(0, 0);
+}
+
+function applyRoute() {
+  const params = new URLSearchParams(location.hash.slice(1));
+  if (!me || params.has("join") || params.has("invite")) return false;
+  const club = params.get("club");
+  if (club) return applyClubRoute(club, params);
+  let view = slugTo(viewSlugs, params.get("view"));
+  if (!view || (view === "Admin" && me.role !== "admin")) return false;
+  if (view === "Book" && !params.get("book")) view = "Books";
+  if (view === "Profile" && !params.get("profile")) view = "People";
+  selectSection(view);
+  if (view === "Book" && params.get("book") !== bookID) {
+    bookID = params.get("book");
+    bookPostsPage = undefined;
+    bookEdit = false;
+    linkingEdition = false;
+    resetSocial();
+  }
+  if (view === "Profile" && params.get("profile") !== profileID) {
+    profileID = params.get("profile");
+    profileTab = "posts";
+    profilePage = undefined;
+    profileShelfStatus = "";
+    resetSocial();
+  }
+  // Unknown tabs fall back to the first one when the page renders.
+  if (view === "Settings" && params.get("tab")) settingsTab = params.get("tab");
+  if (view === "Admin") adminTab = params.get("tab") || undefined;
+  return true;
+}
+
+function applyClubRoute(club, params) {
   if (!clubs.some(({ id }) => id === club)) {
-    toast("That club isn’t one of yours on this instance.", true);
-    return false;
+    // Administrators may open any club without joining; the server decides what anyone else can see.
+    if (me.role !== "admin") {
+      toast("That club isn’t one of yours on this instance.", true);
+      return false;
+    }
+    if (observed?.id !== club) observed = { id: club, name: "Club" };
   }
-  selectClub(club);
-  if (read) readID = read;
-  if (linkedThread || named === "Discussion") {
-    thread = linkedThread || "general";
-    section = "Discussion";
-  } else {
-    section = named ?? "Reading";
+  const linkedThread = params.get("thread");
+  const next = linkedThread ? "Discussion" : slugTo(sectionSlugs, params.get("section")) ?? "Reading";
+  if (clubID !== club) selectClub(club);
+  selectSection(next);
+  const read = params.get("read") || undefined;
+  if (read !== readID) {
+    readID = read;
+    resetRead();
   }
+  if (next === "Discussion") {
+    const named = linkedThread || "general";
+    if (named !== thread) {
+      feedDiscussion = undefined;
+      resetDiscussion();
+    }
+    thread = named;
+    // A linked post needs its read; anything that is not an opaque post ID is ignored.
+    const post = params.get("post");
+    const linked = read && discussionPostID.test(post ?? "") ? post : undefined;
+    if (linked !== feedDiscussion?.postID) {
+      feedDiscussion = linked && { clubID: club, readID: read, threadID: named, postID: linked };
+    }
+  }
+  eventID = params.get("event") || undefined;
+  scrapbookReadID = params.get("scrapbook") || undefined;
   return true;
 }
 
@@ -3181,7 +3707,7 @@ function openSession(club, id) {
 }
 
 const ui = {
-  api, node, title, quiet, panel, line, list, badge, input, area, choices, group, button, form, draftForm, drafts, isDirty, toast, perform,
+  api, node, title, quiet, panel, line, list, badge, input, area, choices, group, button, form, actionRow, draftForm, drafts, isDirty, toast, perform,
   render: () => render(), has, count, day, dateTime, duration, emptyState, cover, bookRow, bookPicker, fileSize, hashParam, dateInputValue,
   clubs: () => clubs, openBook, openClubRead, openSession, memberAvatar, refocus, me: () => me,
   refreshDiscovery: async () => { discovery = await api("discovery"); },
@@ -3190,6 +3716,7 @@ const onboarding = createOnboarding(ui);
 const planning = createPlanning(ui);
 const journal = createJournal(ui);
 const setup = createSetup(ui);
+const connections = createConnections(ui);
 const together = createTogether(ui);
 
 function announceRoute() {
@@ -3198,7 +3725,7 @@ function announceRoute() {
     hashParam("join") ? "Join a club" :
     section === "Manage clubs" || (!club && !standaloneSections.includes(section)) ? "Clubs" :
     standaloneSections.includes(section) ? section :
-    [section === "Sessions" && eventID ? "Session" : section === "History" && scrapbookReadID ? "Scrapbook" : clubSectionLabels[section] ?? section, club.name].join(" · ");
+    [clubSectionTitle(), club.name].join(" · ");
   document.title = label + " · book club: by Enve";
   if (announced !== undefined && announced !== label) announcer.textContent = label;
   announced = label;
@@ -3207,6 +3734,7 @@ function announceRoute() {
 async function render() {
   const current = ++version;
   clearScreenTimers();
+  app.querySelector(".catalog-dialog[open]")?.close();
   const request = pendingFocus;
   pendingFocus = undefined;
   const source = request?.source ?? document.activeElement;
@@ -3215,6 +3743,7 @@ async function render() {
   const settle = () => {
     carriedFocus = undefined;
     if (memo && !restoreFocus(memo, request?.keys) && memo.root === app) focusContent({ preventScroll: true });
+    syncRoute();
     announceRoute();
   };
   if (!me) {
@@ -3232,7 +3761,7 @@ async function render() {
   let shown = false;
   try {
     let content;
-    if (hashParam("join")) content = onboarding.joinPanel(me, joinedClub, () => { history.replaceState(null, "", "/"); return render(); });
+    if (hashParam("join")) content = onboarding.joinPanel(me, joinedClub, () => { history.replaceState(null, "", "/"); routeMode = "replace"; return render(); });
     else if (section === "Home" && has("social-feed")) content = await socialHome();
     else if (section === "Books" && has("books")) content = await booksScreen();
     else if (section === "Book" && has("books") && bookID) content = await bookScreen();
@@ -3292,18 +3821,29 @@ async function boot() {
     if (has("social-feed")) section = "Home";
     // A sign-up invitation is of no use to someone who already has a profile.
     if (hashParam("invite") && !hashParam("join")) history.replaceState(null, "", "/");
-    await reloadClubs();
-    if (applyLocation()) await render();
+    await reloadClubs(false);
+    applyRoute();
+    routeMode = "replace";
+    await render();
   } else {
     await render();
   }
 }
 
+// Back, forward and edited addresses arrive here; the app's own navigation never changes the hash this way.
 window.addEventListener("hashchange", () => perform(null, () => {
-  if (!me && hashParam("invite")) screen = "signup";
-  applyLocation();
+  if (!me) {
+    if (hashParam("invite")) screen = "signup";
+    return render();
+  }
+  applyRoute();
+  routeMode = "replace";
   return render();
 }));
+wideLayout.addEventListener("change", () => {
+  const menu = app.querySelector(".site-nav");
+  if (menu) menu.open = wideLayout.matches || navOpen;
+});
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && me) perform(null, refreshUnread);
 });
@@ -3311,7 +3851,7 @@ document.addEventListener("keydown", () => { keyboardUser = true; }, true);
 document.addEventListener("pointerdown", () => { keyboardUser = false; }, true);
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape" || event.defaultPrevented) return;
-  const menu = document.querySelector(".more-menu[open]");
+  const menu = document.querySelector(".more-menu[open]") ?? (!wideLayout.matches && event.target.closest?.(".site-nav[open]"));
   if (menu) {
     event.preventDefault();
     menu.open = false;
