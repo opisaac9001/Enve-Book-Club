@@ -33,10 +33,12 @@ The server stores its data in SQLite and keeps shared book files alongside it. M
 
 ## Screenshots
 
-Captured in the browser on a test server, using fictional readers and books. Click a screenshot to view it at full size; the [complete gallery](screenshots/README.md) has ten screens.
+Browser screenshots use fictional readers and books. Click an image to open it at full size, or browse the [complete gallery](screenshots/README.md).
 
-| Reading plans | Chapter discussions |
+| Library picker | Discussion on mobile |
 | --- | --- |
+| [![Club library with book covers, search, and format filters](screenshots/11-library-picker.jpg)](screenshots/11-library-picker.jpg) | [![Mobile club discussion with unread posts and a threaded reply](screenshots/12-mobile-discussion.jpg)](screenshots/12-mobile-discussion.jpg) |
+| **Reading plans** | **Chapter discussions** |
 | [![Reading checkpoints and shared progress](screenshots/03-reading-plan.jpg)](screenshots/03-reading-plan.jpg) | [![Chapter discussion with a pinned prompt](screenshots/07-chapter-discussion.jpg)](screenshots/07-chapter-discussion.jpg) |
 | **Reading sessions** | **Books and reviews** |
 | [![Scheduled session with RSVP and calendar export](screenshots/06-reading-session.jpg)](screenshots/06-reading-session.jpg) | [![Book details, shelf status, and a review](screenshots/08-book-and-review.jpg)](screenshots/08-book-and-review.jpg) |

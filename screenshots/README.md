@@ -1,8 +1,20 @@
 # Browser screenshots
 
-Ten screens from Enve Book Club running on a dedicated test server. Profiles, books, reviews, and discussions use fictional sample data. These are real browser captures, not mockups.
+Browser screenshots from Enve Book Club with fictional readers, books, reviews, and discussions.
 
 [Back to the project](../README.md) · [Setup guide](../docs/hosting.md) · [Discord](https://discord.gg/Hw4nmXRehb) · [Buy Me a Coffee](https://buymeacoffee.com/envebookplayer)
+
+## Library picker
+
+Search the club's connected library or filter the shelf by ebook and audiobook.
+
+![Club library with book covers, search, and format filters](11-library-picker.jpg)
+
+## Discussion on mobile
+
+Unread posts and replies are marked as you catch up on a chapter discussion.
+
+![Mobile club discussion with unread posts and a threaded reply](12-mobile-discussion.jpg)
 
 ## Club home
 
