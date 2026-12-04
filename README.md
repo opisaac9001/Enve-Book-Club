@@ -21,22 +21,24 @@ Pick a book, set a reading plan, and talk about it as you go. Members can bring 
 
 ## Features
 
-- Private clubs with invitations, reading checkpoints, and optional progress sharing.
+- Private clubs with invitations, unlimited-use welcome links, reading checkpoints, and optional progress sharing.
 - Chapter discussions, quotes, predictions, and spoiler controls.
 - Book nominations, voting, and a queue for upcoming reads.
 - Reading sessions, meeting polls, calendar export, and in-app reminders.
 - Personal shelves, a private journal, and a year in review.
 - A browser reader for shared EPUBs, PDFs, and audiobooks.
-- Optional catalogs from Audiobookshelf, Grimmory, OPDS, or a custom adapter.
+- Connect Grimmory or Audiobookshelf with your usual username and password, or add an OPDS catalog.
 
 The server stores its data in SQLite and keeps shared book files alongside it. Members do not give the club their personal library-server credentials.
 
 ## Screenshots
 
-Captured in the browser on a test server, using fictional readers and books. Click a screenshot to view it at full size; the [complete gallery](screenshots/README.md) has ten screens.
+Browser screenshots use fictional readers and books. Click an image to open it at full size, or browse the [complete gallery](screenshots/README.md).
 
-| Reading plans | Chapter discussions |
+| Library picker | Discussion on mobile |
 | --- | --- |
+| [![Club library with book covers, search, and format filters](screenshots/11-library-picker.jpg)](screenshots/11-library-picker.jpg) | [![Mobile club discussion with unread posts and a threaded reply](screenshots/12-mobile-discussion.jpg)](screenshots/12-mobile-discussion.jpg) |
+| **Reading plans** | **Chapter discussions** |
 | [![Reading checkpoints and shared progress](screenshots/03-reading-plan.jpg)](screenshots/03-reading-plan.jpg) | [![Chapter discussion with a pinned prompt](screenshots/07-chapter-discussion.jpg)](screenshots/07-chapter-discussion.jpg) |
 | **Reading sessions** | **Books and reviews** |
 | [![Scheduled session with RSVP and calendar export](screenshots/06-reading-session.jpg)](screenshots/06-reading-session.jpg) | [![Book details, shelf status, and a review](screenshots/08-book-and-review.jpg)](screenshots/08-book-and-review.jpg) |
@@ -54,7 +56,7 @@ docker compose up --build -d
 docker compose exec book-club node src/homelab/setup.mjs --name "Your name" --username you
 ```
 
-The setup command prompts for a password and prints a recovery key. Keep the key somewhere safe, then open [localhost:8794](http://localhost:8794) and sign in. In **Admin**, invite your readers and choose who can host clubs.
+The setup command prompts for a password and prints a recovery key. Keep the key somewhere safe, then open [localhost:8794](http://localhost:8794) and sign in. In **Admin**, invite your readers and choose who can host clubs. Open **Libraries** to connect Grimmory, Audiobookshelf, or OPDS without editing server files.
 
 For a direct Node installation, use Node 24 or newer. No npm packages are needed to run the server:
 

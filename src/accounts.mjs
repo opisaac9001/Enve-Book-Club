@@ -32,7 +32,7 @@ async function throttleClient(c, group) {
 }
 
 const usernameTaken = async (c, username) => Boolean(await c.first("SELECT 1 FROM accounts WHERE username = ?", username));
-const invitationOpen = "code_hash = ? AND expires_at > ? AND used < max_uses";
+const invitationOpen = "code_hash = ? AND expires_at > ? AND (unlimited = 1 OR used < max_uses)";
 const clubInviteOpen = "code_hash = ? AND expires_at > ?";
 const enabled = "disabled_at IS NULL";
 

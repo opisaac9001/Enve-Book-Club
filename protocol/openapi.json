@@ -1170,6 +1170,88 @@
         }
       }
     },
+    "/clubs/{club}/reads/{read}/threads/{thread}/seen": {
+      "parameters": [
+        {
+          "name": "club",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        {
+          "name": "read",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        {
+          "name": "thread",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "put": {
+        "operationId": "markDiscussionSeen",
+        "summary": "Mark the caller caught up through a discussion post",
+        "description": "Available to active members. The post must be visible to the caller in this thread. Markers only move forward.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "postID": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                },
+                "required": [
+                  "postID"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "seenAt": {
+                      "type": "integer"
+                    },
+                    "seenPostID": {
+                      "type": "string",
+                      "format": "uuid"
+                    }
+                  },
+                  "required": [
+                    "seenAt",
+                    "seenPostID"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        }
+      }
+    },
     "/clubs/{club}/reads/{read}/threads/{thread}/prompt": {
       "parameters": [
         {
@@ -1402,11 +1484,11 @@
                   "emoji": {
                     "type": "string",
                     "enum": [
-                      "❤️",
-                      "😂",
-                      "😮",
-                      "👏",
-                      "📚"
+                      "\u2764\ufe0f",
+                      "\ud83d\ude02",
+                      "\ud83d\ude2e",
+                      "\ud83d\udc4f",
+                      "\ud83d\udcda"
                     ]
                   },
                   "enabled": {
@@ -2227,6 +2309,57 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/OK"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        }
+      }
+    },
+    "/clubs/{club}/reads/{read}/copy/retry": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "club",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        {
+          "in": "path",
+          "name": "read",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "retryHostedCopyImport",
+        "summary": "Retry a failed club copy import",
+        "description": "Retries the original selection if it is still available and the caller can share copies from that same library. Returns 410 when the selection cannot be retried.",
+        "responses": {
+          "202": {
+            "description": "Import started.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "importing": {
+                      "type": "boolean",
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "importing"
+                  ]
                 }
               }
             }
@@ -6679,6 +6812,128 @@
         "description": "Removes the caller's own position. 409 when the caller's session or access to the club ended during the request."
       }
     },
+    "/me/continue-reading": {
+      "get": {
+        "operationId": "getContinueReading",
+        "summary": "The caller\u2019s most recent active reading with a saved place",
+        "description": "Returns only the caller\u2019s summary for a current copy in a club they belong to. Returns null when no reading qualifies.",
+        "responses": {
+          "200": {
+            "description": "Success.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "reading": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "clubID": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "clubName": {
+                              "type": "string"
+                            },
+                            "readID": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "title": {
+                              "type": "string"
+                            },
+                            "author": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "kind": {
+                              "type": "string",
+                              "enum": [
+                                "epub",
+                                "pdf",
+                                "audio"
+                              ]
+                            },
+                            "fraction": {
+                              "anyOf": [
+                                {
+                                  "type": "number",
+                                  "minimum": 0,
+                                  "maximum": 1
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "nextCheckpoint": {
+                              "anyOf": [
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "label": {
+                                      "type": "string"
+                                    },
+                                    "dueAt": {
+                                      "anyOf": [
+                                        {
+                                          "type": "integer"
+                                        },
+                                        {
+                                          "type": "null"
+                                        }
+                                      ]
+                                    }
+                                  },
+                                  "required": [
+                                    "label",
+                                    "dueAt"
+                                  ]
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            }
+                          },
+                          "required": [
+                            "clubID",
+                            "clubName",
+                            "readID",
+                            "title",
+                            "author",
+                            "kind",
+                            "fraction",
+                            "nextCheckpoint"
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "reading"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        }
+      }
+    },
     "/clubs/{club}/reads/{read}/map": {
       "parameters": [
         {
@@ -7190,6 +7445,244 @@
                       "type": "string"
                     }
                   }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        }
+      }
+    },
+    "/admin/connections": {
+      "get": {
+        "operationId": "getAdminConnections",
+        "summary": "List library connections",
+        "description": "Administrators only; requires catalog-connections (Node runtime). Browser writes require origin and CSRF proof.",
+        "responses": {
+          "200": {
+            "description": "Success.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "connections": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/LibraryConnection"
+                      }
+                    }
+                  },
+                  "required": [
+                    "connections"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        }
+      },
+      "post": {
+        "operationId": "postAdminConnections",
+        "summary": "Save or reconnect a library",
+        "description": "Administrators only; requires catalog-connections (Node runtime). Browser writes require origin and CSRF proof.",
+        "responses": {
+          "201": {
+            "description": "Success.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryConnection"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LibraryConnectionInput"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/connections/probe": {
+      "post": {
+        "operationId": "postAdminConnectionsProbe",
+        "summary": "Check credentials and discover libraries",
+        "description": "Administrators only; requires catalog-connections (Node runtime). Browser writes require origin and CSRF proof.",
+        "responses": {
+          "200": {
+            "description": "Success.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryProbe"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LibraryProbeInput"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/connections/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "delete": {
+        "operationId": "deleteAdminConnection",
+        "summary": "Disconnect a library and remove host grants",
+        "description": "Administrators only; requires catalog-connections (Node runtime). Browser writes require origin and CSRF proof.",
+        "responses": {
+          "200": {
+            "description": "Success.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        }
+      }
+    },
+    "/admin/connections/{id}/test": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "testAdminConnection",
+        "summary": "Test a saved library connection",
+        "description": "Administrators only; requires catalog-connections (Node runtime). Browser writes require origin and CSRF proof.",
+        "responses": {
+          "200": {
+            "description": "Success.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        }
+      }
+    },
+    "/clubs/{club}/catalog/{source}/{publication}/cover": {
+      "parameters": [
+        {
+          "name": "club",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "source",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "publication",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getCatalogCover",
+        "summary": "Read a library book cover",
+        "description": "Requires club management and library browse access. Provider URLs and credentials remain on the server. Returns only bounded JPEG, PNG or WebP images for recently browsed publications; missing or expired covers return 404. Responses are private and not cached.",
+        "responses": {
+          "200": {
+            "description": "Cover image",
+            "content": {
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/webp": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
                 }
               }
             }
@@ -8160,12 +8653,58 @@
               }
             ],
             "description": "Present when focus is requested. Contains the visible requested post, including normal spoiler masking, or null if it is unavailable in this thread."
+          },
+          "catchUp": {
+            "$ref": "#/components/schemas/DiscussionCatchUp",
+            "description": "Present for active members. Contains only the requesting member\u2019s discussion marker."
           }
         },
         "required": [
           "posts",
           "before",
           "archived"
+        ]
+      },
+      "DiscussionCatchUp": {
+        "type": "object",
+        "properties": {
+          "seenAt": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "seenPostID": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "firstUnreadPostID": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "seenAt",
+          "seenPostID",
+          "firstUnreadPostID"
         ]
       },
       "Nomination": {
@@ -8612,6 +9151,10 @@
                 "audiobook"
               ]
             }
+          },
+          "coverAvailable": {
+            "type": "boolean",
+            "description": "When true, the authenticated catalog cover endpoint can supply a thumbnail. Availability may expire; browse again to refresh."
           }
         },
         "required": [
@@ -8838,12 +9381,38 @@
                 "type": "null"
               }
             ]
+          },
+          "retry": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CopyRetrySource"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The source of a failed import that the caller can still retry. Only shown to eligible managers."
           }
         },
         "required": [
           "copy",
           "importing",
           "error"
+        ]
+      },
+      "CopyRetrySource": {
+        "type": "object",
+        "properties": {
+          "sourceID": {
+            "type": "string"
+          },
+          "sourceName": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sourceID",
+          "sourceName"
         ]
       },
       "DiscussionPrompt": {
@@ -9220,10 +9789,14 @@
             "default": 7
           },
           "maxUses": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "minimum": 1,
             "maximum": 100,
-            "default": 1
+            "default": 1,
+            "description": "Null means unlimited uses on instances advertising unlimited-invitations; finite limits are 1\u2013100."
           },
           "clubCode": {
             "type": "string",
@@ -9245,7 +9818,11 @@
             "type": "integer"
           },
           "maxUses": {
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Null means unlimited uses on instances advertising unlimited-invitations; finite limits are 1\u2013100."
           },
           "clubID": {
             "type": [
@@ -9282,7 +9859,11 @@
             "type": "integer"
           },
           "maxUses": {
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Null means unlimited uses on instances advertising unlimited-invitations; finite limits are 1\u2013100."
           },
           "used": {
             "type": "integer"
@@ -10723,11 +11304,11 @@
           "emoji": {
             "type": "string",
             "enum": [
-              "❤️",
-              "😂",
-              "😮",
-              "👏",
-              "📚"
+              "\u2764\ufe0f",
+              "\ud83d\ude02",
+              "\ud83d\ude2e",
+              "\ud83d\udc4f",
+              "\ud83d\udcda"
             ]
           },
           "enabled": {
@@ -14226,6 +14807,173 @@
             "type": "integer"
           }
         }
+      },
+      "LibraryConnection": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "grimmory",
+              "audiobookshelf",
+              "opds",
+              "book-club"
+            ]
+          },
+          "url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "auth": {
+            "type": "string",
+            "enum": [
+              "password",
+              "opds",
+              "token"
+            ]
+          },
+          "libraryID": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "libraryName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "shareFiles": {
+            "type": "boolean"
+          },
+          "managed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "type",
+          "shareFiles",
+          "managed"
+        ],
+        "description": "Administrators only. Static connections omit URL, authentication method and library details. No saved secrets are returned."
+      },
+      "LibraryProbeInput": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "grimmory",
+              "audiobookshelf",
+              "opds"
+            ]
+          },
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "maxLength": 2048
+          },
+          "auth": {
+            "type": "string",
+            "enum": [
+              "password",
+              "opds",
+              "token"
+            ]
+          },
+          "username": {
+            "type": "string",
+            "maxLength": 8192,
+            "writeOnly": true
+          },
+          "password": {
+            "type": "string",
+            "maxLength": 8192,
+            "writeOnly": true
+          },
+          "token": {
+            "type": "string",
+            "maxLength": 8192,
+            "writeOnly": true
+          }
+        },
+        "required": [
+          "type",
+          "url"
+        ],
+        "description": "Normal Grimmory/ABS sign-in uses username/password. Grimmory auth=opds uses its OPDS user. ABS accepts token instead. Generic OPDS may omit both credentials."
+      },
+      "LibraryProbe": {
+        "type": "object",
+        "properties": {
+          "probeID": {
+            "type": "string"
+          },
+          "expiresAt": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "libraries": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "name"
+              ]
+            }
+          }
+        },
+        "required": [
+          "probeID",
+          "expiresAt",
+          "libraries"
+        ]
+      },
+      "LibraryConnectionInput": {
+        "type": "object",
+        "properties": {
+          "probeID": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 72
+          },
+          "shareFiles": {
+            "type": "boolean"
+          },
+          "libraryID": {
+            "type": "string"
+          },
+          "replaceID": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "probeID",
+          "name",
+          "shareFiles"
+        ],
+        "description": "A probe lasts five minutes and is bound to the creating session. Native sign-ins require libraryID. Reconnect with replaceID preserves identity and grants for the same service, address, mode and library."
       }
     }
   }

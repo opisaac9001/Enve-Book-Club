@@ -17,9 +17,9 @@ const stillAdmin = (c) => { const live = authority(c); return c.first(`SELECT 1 
 async function overview(c) {
   const [accounts, invitations, clubs, grants] = await c.batch([
     c.sql(`SELECT ${accountFields} FROM accounts ORDER BY name, id LIMIT 500`),
-    c.sql(`SELECT signup_invitations.id, signup_invitations.created_at AS createdAt, expires_at AS expiresAt, max_uses AS maxUses, used,
+    c.sql(`SELECT signup_invitations.id, signup_invitations.created_at AS createdAt, expires_at AS expiresAt, CASE WHEN unlimited = 1 THEN NULL ELSE max_uses END AS maxUses, used,
       club_id AS clubID, clubs.name AS clubName FROM signup_invitations LEFT JOIN clubs ON clubs.id = club_id
-      WHERE expires_at > ? AND used < max_uses ORDER BY signup_invitations.created_at DESC`, c.now),
+      WHERE expires_at > ? AND (unlimited = 1 OR used < max_uses) ORDER BY signup_invitations.created_at DESC`, c.now),
     c.sql(`SELECT clubs.id, clubs.name, owner_id AS ownerID, accounts.name AS ownerName, accounts.disabled_at IS NOT NULL AS ownerDisabled,
       clubs.created_at AS createdAt, (SELECT count(*) FROM memberships WHERE club_id = clubs.id AND state = 'active') AS members
       FROM clubs JOIN accounts ON accounts.id = owner_id ORDER BY clubs.name, clubs.id LIMIT 500`),
@@ -44,9 +44,9 @@ async function setRegistration(c) {
 async function createInvitation(c) {
   const input = await c.body();
   const days = input.expiresInDays ?? 7;
-  const uses = input.maxUses ?? 1;
-  if (!Number.isInteger(days) || days < 1 || days > 30 || !Number.isInteger(uses) || uses < 1 || uses > 100) {
-    throw new HTTPError(400, "Invitations last 1 to 30 days and allow 1 to 100 sign-ups.");
+  const uses = input.maxUses === undefined ? 1 : input.maxUses;
+  if (!Number.isInteger(days) || days < 1 || days > 30 || (uses !== null && (!Number.isInteger(uses) || uses < 1 || uses > 100))) {
+    throw new HTTPError(400, "Invitations last 1 to 30 days and allow 1 to 100 sign-ups or unlimited uses.");
   }
   const clubCode = input.clubCode == null ? null : await hash(normalizeCode(input.clubCode, 10));
   const club = clubCode && await c.first("SELECT clubs.id, clubs.name FROM invites JOIN clubs ON clubs.id = club_id WHERE code_hash = ? AND expires_at > ?", clubCode, c.now);
@@ -56,9 +56,9 @@ async function createInvitation(c) {
   const expiresAt = c.now + days * day;
   const live = authority(c);
   // The binding is re-read from the club code inside the write, so a code rotated meanwhile cannot bind the wrong club.
-  const result = await c.run(`INSERT INTO signup_invitations (id, code_hash, created_by, created_at, expires_at, max_uses, club_id)
-    SELECT ?, ?, ?, ?, ?, ?, ? WHERE ${live.sql} AND (? IS NULL OR EXISTS (SELECT 1 FROM invites WHERE club_id = ? AND code_hash = ? AND expires_at > ?))`,
-  id, await hash(invitation), c.user, c.now, expiresAt, uses, club?.id ?? null, ...live.args, clubCode, club?.id ?? null, clubCode, c.now);
+  const result = await c.run(`INSERT INTO signup_invitations (id, code_hash, created_by, created_at, expires_at, max_uses, club_id, unlimited)
+    SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE ${live.sql} AND (? IS NULL OR EXISTS (SELECT 1 FROM invites WHERE club_id = ? AND code_hash = ? AND expires_at > ?))`,
+  id, await hash(invitation), c.user, c.now, expiresAt, uses ?? 1, club?.id ?? null, Number(uses === null), ...live.args, clubCode, club?.id ?? null, clubCode, c.now);
   if (!result.meta.changes) {
     if (!await stillAdmin(c)) throw denied();
     throw new HTTPError(404, "This club invitation is unavailable. Create a fresh club invite and try again.", "club_invitation_invalid");
@@ -153,6 +153,10 @@ export async function adminRoutes(c) {
   const [root, section, id, sub, target] = c.path;
   if (root !== "admin") return null;
   if (c.account.role !== "admin") throw denied();
+  if (section === "connections") {
+    if (!c.env.CONNECTIONS) throw new HTTPError(404, "Library connections are available on the Node server.");
+    return c.env.CONNECTIONS.handle(c);
+  }
   if (!section && c.method === "GET") return overview(c);
   if (section === "registration" && !id && c.method === "PUT") return setRegistration(c);
   if (section === "invitations" && !id && c.method === "POST") return createInvitation(c);

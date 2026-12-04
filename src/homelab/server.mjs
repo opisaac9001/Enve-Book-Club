@@ -10,6 +10,7 @@ import worker from "../worker.mjs";
 import { defaultSourceURL, registrationPolicies } from "../accounts.mjs";
 import { openDatabase } from "./sqlite.mjs";
 import { loadCatalogs } from "./catalogs.mjs";
+import { createConnections } from "./connections.mjs";
 import { createMediaStore } from "./media.mjs";
 import { createPasswordService } from "./passwords.mjs";
 import { createBrowserSessions } from "./browser.mjs";
@@ -53,10 +54,14 @@ export async function startServer({
   mkdirSync(dirname(database), { recursive: true, mode: 0o700 });
   const DB = openDatabase(database);
   let media;
-  try { if (mediaDirectory) media = createMediaStore(DB, mediaDirectory, maxCopyBytes); }
+  let connections;
+  try {
+    if (mediaDirectory) media = createMediaStore(DB, mediaDirectory, maxCopyBytes);
+    connections = createConnections({ file: database === ":memory:" ? null : database + ".connections.json", catalogs, DB });
+  }
   catch (error) { DB.close(); throw error; }
   const env = {
-    DB, CATALOGS: catalogs, CLUB_MEDIA: media, CLUB_MODERATOR_TOKEN: moderatorToken, CLUB_BLOCKED_WORDS: blockedWords,
+    DB, CATALOGS: catalogs, CONNECTIONS: connections, CLUB_MEDIA: media, CLUB_MODERATOR_TOKEN: moderatorToken, CLUB_BLOCKED_WORDS: blockedWords,
     PASSWORDS: passwords, BROWSER: createBrowserSessions(publicOrigin), BOOK_CLUB_REGISTRATION: registration, BOOK_CLUB_SOURCE_URL: sourceURL,
     HOST_STATUS: createHostStatus({ database, mediaDirectory: media ? mediaDirectory : null, publicOrigin,
       trustedProxies: proxies.size, webOrigins: allowedOrigins.size }),

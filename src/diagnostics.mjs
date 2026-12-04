@@ -49,7 +49,7 @@ async function diagnostics(c) {
       sum(role = 'admin' AND disabled_at IS NULL AND password_hash IS NULL) AS administratorsWithoutPassword FROM accounts`),
     c.sql(`SELECT count(*) AS clubs, sum(NOT EXISTS (SELECT 1 FROM accounts WHERE id = clubs.owner_id AND disabled_at IS NULL AND role IN ('host', 'admin'))) AS orphanedClubs
       FROM clubs`),
-    c.sql("SELECT count(*) AS count FROM signup_invitations WHERE expires_at > ? AND used < max_uses", c.now),
+    c.sql("SELECT count(*) AS count FROM signup_invitations WHERE expires_at > ? AND (unlimited = 1 OR used < max_uses)", c.now),
     c.sql("SELECT catalog_id AS catalogID, count(*) AS count FROM catalog_grants GROUP BY catalog_id"),
     c.sql("SELECT manifest FROM hosted_copies"),
     c.sql("SELECT 1 FROM instance_settings WHERE key = 'registration'"),
