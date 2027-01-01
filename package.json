@@ -18,7 +18,7 @@
     "verify:release": "node scripts/verify-release.mjs"
   },
   "devDependencies": {
-    "wrangler": "^4.0.0"
+    "wrangler": "^4.177.0"
   },
   "description": "A self-hosted reading club with a browser client, shared reading plans, discussions, and a documented HTTP API.",
   "engines": {
